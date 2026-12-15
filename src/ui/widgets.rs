@@ -179,3 +179,184 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     .min_size(Vec2::new(0.0, 32.0));
     ui.add(btn)
 }
+
+/// Paint a crisp magnifying glass search icon.
+pub fn paint_search_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let lens = Pos2::new(center.x - 1.5, center.y - 1.5);
+    painter.circle_stroke(lens, 4.5, Stroke::new(1.5_f32, color));
+    painter.line_segment(
+        [
+            Pos2::new(lens.x + 3.2, lens.y + 3.2),
+            Pos2::new(center.x + 5.5, center.y + 5.5),
+        ],
+        Stroke::new(1.7_f32, color),
+    );
+}
+
+/// Render a Discord-style image attachment card (used in both chat feed and Images search tab).
+pub fn draw_image_card(
+    ui: &mut Ui,
+    filename: &str,
+    width_px: u32,
+    height_px: u32,
+    accent: Color32,
+    card_size: Vec2,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(card_size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+
+        // Dark card container with subtle border.
+        p.rect_filled(rect, CornerRadius::same(8), theme::BG_SIDEBAR);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(
+                1.0_f32,
+                if resp.hovered() {
+                    theme::BLURPLE
+                } else {
+                    theme::DIVIDER_SUBTLE
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+
+        // Styled preview canvas area (top 72%).
+        let preview_h = (rect.height() - 32.0).max(40.0);
+        let preview_rect = Rect::from_min_size(
+            Pos2::new(rect.left() + 6.0, rect.top() + 6.0),
+            Vec2::new((rect.width() - 12.0).max(20.0), preview_h),
+        );
+
+        let bg_tint = Color32::from_rgb(
+            (accent.r() as u16 / 4 + 26) as u8,
+            (accent.g() as u16 / 4 + 28) as u8,
+            (accent.b() as u16 / 4 + 34) as u8,
+        );
+        p.rect_filled(preview_rect, CornerRadius::same(5), bg_tint);
+
+        // Minimalist geometric landscape/frame graphic inside preview.
+        let cx = preview_rect.center().x;
+        let cy = preview_rect.center().y;
+        let sun = Pos2::new(preview_rect.right() - 24.0, preview_rect.top() + 20.0);
+        p.circle_filled(sun, 8.0, accent);
+
+        let mtn1 = vec![
+            Pos2::new(preview_rect.left() + 10.0, preview_rect.bottom() - 8.0),
+            Pos2::new(cx - 16.0, cy - 6.0),
+            Pos2::new(cx + 22.0, preview_rect.bottom() - 8.0),
+        ];
+        p.add(egui::Shape::convex_polygon(
+            mtn1,
+            Color32::from_rgba_premultiplied(accent.r(), accent.g(), accent.b(), 150),
+            Stroke::NONE,
+        ));
+
+        let mtn2 = vec![
+            Pos2::new(cx - 4.0, preview_rect.bottom() - 8.0),
+            Pos2::new(cx + 28.0, cy + 4.0),
+            Pos2::new(preview_rect.right() - 10.0, preview_rect.bottom() - 8.0),
+        ];
+        p.add(egui::Shape::convex_polygon(
+            mtn2,
+            Color32::from_rgba_premultiplied(accent.r(), accent.g(), accent.b(), 95),
+            Stroke::NONE,
+        ));
+
+        // Dimension pill in top-left of image preview.
+        let dim_rect = Rect::from_min_size(
+            Pos2::new(preview_rect.left() + 6.0, preview_rect.top() + 6.0),
+            Vec2::new(66.0, 18.0),
+        );
+        p.rect_filled(
+            dim_rect,
+            CornerRadius::same(4),
+            Color32::from_black_alpha(135),
+        );
+        p.text(
+            dim_rect.center(),
+            Align2::CENTER_CENTER,
+            format!("{}×{}", width_px, height_px),
+            FontId::proportional(10.0),
+            theme::TEXT_PRIMARY,
+        );
+
+        // Footer with filename.
+        let footer_y = preview_rect.bottom() + 13.0;
+        let clip = Rect::from_min_max(
+            Pos2::new(rect.left() + 8.0, preview_rect.bottom()),
+            Pos2::new(rect.right() - 8.0, rect.bottom()),
+        );
+        p.with_clip_rect(clip).text(
+            Pos2::new(rect.left() + 10.0, footer_y),
+            Align2::LEFT_CENTER,
+            filename,
+            FontId::proportional(11.5),
+            theme::TEXT_NORMAL,
+        );
+    }
+    resp
+}
+
+/// Render a Discord-style file attachment card (`#2B2D31` rounded box with document icon, name, and size).
+pub fn draw_file_card(ui: &mut Ui, filename: &str, size_label: &str, max_width: f32) -> Response {
+    let width = max_width.clamp(160.0, 340.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(6), theme::BG_SIDEBAR);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(
+                1.0_f32,
+                if resp.hovered() {
+                    theme::BLURPLE
+                } else {
+                    theme::DIVIDER_SUBTLE
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+
+        // Document icon box on the left.
+        let doc_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 24.0, rect.center().y),
+            Vec2::new(22.0, 28.0),
+        );
+        p.rect_filled(doc_rect, CornerRadius::same(3), theme::BLURPLE);
+        for dy in [-5.0, 0.0, 5.0] {
+            p.line_segment(
+                [
+                    Pos2::new(doc_rect.left() + 5.0, doc_rect.center().y + dy),
+                    Pos2::new(doc_rect.right() - 5.0, doc_rect.center().y + dy),
+                ],
+                Stroke::new(1.5_f32, Color32::WHITE),
+            );
+        }
+
+        let text_left = rect.left() + 44.0;
+        let clip = Rect::from_min_max(
+            Pos2::new(text_left, rect.top()),
+            Pos2::new(rect.right() - 10.0, rect.bottom()),
+        );
+        let tp = p.with_clip_rect(clip);
+        tp.text(
+            Pos2::new(text_left, rect.top() + 18.0),
+            Align2::LEFT_CENTER,
+            filename,
+            FontId::proportional(13.0),
+            Color32::from_rgb(0x00, 0xA8, 0xFC),
+        );
+        tp.text(
+            Pos2::new(text_left, rect.top() + 35.0),
+            Align2::LEFT_CENTER,
+            size_label,
+            FontId::proportional(11.0),
+            theme::TEXT_MUTED,
+        );
+    }
+    resp
+}
+

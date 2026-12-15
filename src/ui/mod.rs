@@ -2,16 +2,17 @@ pub mod chat;
 pub mod modals;
 pub mod profile_panel;
 pub mod rail;
+pub mod search_panel;
 pub mod sidebar;
 pub mod theme;
 pub mod widgets;
 
 use std::time::Duration;
 
-use egui::{CentralPanel, Context, Frame, Margin, SidePanel, Stroke};
+use egui::{CentralPanel, Context, Frame, Key, Margin, SidePanel, Stroke};
 
 use crate::models::ServerConfig;
-use crate::state::AppState;
+use crate::state::{ActiveModal, AppState};
 
 /// Top-level `eframe::App` implementing the 4-pane Discord desktop layout for 1:1 DMs.
 pub struct DiscordClientApp {
@@ -34,6 +35,19 @@ impl eframe::App for DiscordClientApp {
         if !self.theme_applied {
             theme::apply_discord_theme(ctx);
             self.theme_applied = true;
+        }
+
+        // Global Ctrl+F shortcut opens/focuses the Discord search bar.
+        if self.state.modal == ActiveModal::None {
+            if ctx.input(|i| i.key_pressed(Key::F) && (i.modifiers.ctrl || i.modifiers.command)) {
+                self.state.open_search(None);
+            } else if self.state.search_panel_open
+                && self.state.editing.is_none()
+                && self.state.replying_to.is_none()
+                && ctx.input(|i| i.key_pressed(Key::Escape))
+            {
+                self.state.close_search();
+            }
         }
 
         // Poll asynchronous events from the active MessagingBackend.
@@ -70,8 +84,21 @@ impl eframe::App for DiscordClientApp {
                 sidebar::render_sidebar(ui, &mut self.state);
             });
 
-        // 3. Optional right-hand 280px User Profile Panel (#232428).
-        if self.state.show_profile_panel && self.state.active_conversation().is_some() {
+        // 3. Right-hand Panel: Discord Search Results Drawer (330px) OR User Profile Panel (280px).
+        if self.state.search_panel_open {
+            SidePanel::right("discord_search_panel")
+                .exact_width(330.0)
+                .resizable(false)
+                .frame(
+                    Frame::new()
+                        .fill(theme::BG_SIDEBAR)
+                        .stroke(Stroke::new(1.0_f32, theme::DIVIDER_DARK))
+                        .inner_margin(Margin::ZERO),
+                )
+                .show(ctx, |ui| {
+                    search_panel::render_search_panel(ui, &mut self.state);
+                });
+        } else if self.state.show_profile_panel && self.state.active_conversation().is_some() {
             SidePanel::right("discord_profile_panel")
                 .exact_width(280.0)
                 .resizable(false)

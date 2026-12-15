@@ -132,6 +132,53 @@ pub enum MessageDelivery {
     Failed,
 }
 
+/// Type of media or file attached to a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttachmentKind {
+    Image {
+        width: u32,
+        height: u32,
+        accent_color: Rgb,
+    },
+    File {
+        size_bytes: u64,
+    },
+}
+
+/// Media or file attachment embedded in a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: String,
+    pub filename: String,
+    pub kind: AttachmentKind,
+    pub url: Option<String>,
+}
+
+impl Attachment {
+    pub fn is_image(&self) -> bool {
+        matches!(self.kind, AttachmentKind::Image { .. })
+    }
+
+    pub fn is_file(&self) -> bool {
+        matches!(self.kind, AttachmentKind::File { .. })
+    }
+
+    pub fn size_label(&self) -> String {
+        match self.kind {
+            AttachmentKind::Image { width, height, .. } => format!("{}×{}", width, height),
+            AttachmentKind::File { size_bytes } => {
+                if size_bytes >= 1_048_576 {
+                    format!("{:.1} MB", size_bytes as f64 / 1_048_576.0)
+                } else if size_bytes >= 1024 {
+                    format!("{:.1} KB", size_bytes as f64 / 1024.0)
+                } else {
+                    format!("{} B", size_bytes)
+                }
+            }
+        }
+    }
+}
+
 /// A single message inside a 1:1 conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -142,7 +189,34 @@ pub struct Message {
     pub created_at: DateTime<Utc>,
     pub edited_at: Option<DateTime<Utc>>,
     pub reply_to: Option<MessageId>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
     pub delivery: MessageDelivery,
+}
+
+impl Message {
+    pub fn has_images(&self) -> bool {
+        self.attachments.iter().any(Attachment::is_image)
+    }
+
+    pub fn has_files(&self) -> bool {
+        self.attachments.iter().any(Attachment::is_file)
+    }
+
+    pub fn has_links(&self) -> bool {
+        self.content.contains("http://") || self.content.contains("https://")
+    }
+
+    pub fn extracted_links(&self) -> Vec<String> {
+        self.content
+            .split_whitespace()
+            .filter(|tok| tok.starts_with("http://") || tok.starts_with("https://"))
+            .map(|tok| {
+                tok.trim_end_matches(|c: char| matches!(c, '.' | ',' | ')' | ']' | '!' | '?'))
+                    .to_string()
+            })
+            .collect()
+    }
 }
 
 /// A 1:1 direct message conversation between the local user and one peer.

@@ -1,0 +1,34 @@
+use messaging_client::models::{BackendMode, ServerConfig};
+use messaging_client::ui::DiscordClientApp;
+
+fn main() -> eframe::Result<()> {
+    // Allow pre-configuring server URL or mode via environment variables once your server is ready.
+    let mut config = ServerConfig::default();
+    if let Ok(url) = std::env::var("MESSAGING_SERVER_URL") {
+        if !url.trim().is_empty() {
+            config.server_url = url;
+        }
+    }
+    if let Ok(token) = std::env::var("MESSAGING_AUTH_TOKEN") {
+        config.auth_token = token;
+    }
+    if let Ok(mode) = std::env::var("MESSAGING_MODE") {
+        if mode.eq_ignore_ascii_case("remote") {
+            config.mode = BackendMode::Remote;
+        }
+    }
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Relay — Direct Messages")
+            .with_inner_size([1240.0, 780.0])
+            .with_min_inner_size([860.0, 560.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Relay — Direct Messages",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(DiscordClientApp::new(cc, config)))),
+    )
+}

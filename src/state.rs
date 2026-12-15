@@ -1,0 +1,536 @@
+use std::collections::HashMap;
+
+use chrono::Utc;
+
+use crate::backend::{create_backend, BackendCommand, BackendEvent, MessagingBackend};
+use crate::models::{
+    ConnectionState, ConversationId, DirectConversation, Message, MessageDelivery, MessageId,
+    Presence, Rgb, ServerConfig, User, UserId,
+};
+
+/// Active editing target in the message composer.
+#[derive(Debug, Clone)]
+pub struct EditingMessage {
+    pub conversation_id: ConversationId,
+    pub message_id: MessageId,
+    pub original_content: String,
+}
+
+/// Active reply target in the message composer.
+#[derive(Debug, Clone)]
+pub struct ReplyingTo {
+    pub conversation_id: ConversationId,
+    pub message_id: MessageId,
+    pub author_name: String,
+    pub preview: String,
+}
+
+/// Modal dialog currently displayed on top of the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveModal {
+    None,
+    NewDm,
+    ServerSettings,
+}
+
+/// Complete client application state (decoupled from egui rendering so it can be unit-tested).
+pub struct AppState {
+    pub config: ServerConfig,
+    pub connection: ConnectionState,
+    pub current_user: User,
+    pub conversations: Vec<DirectConversation>,
+    pub active_conversation_id: Option<ConversationId>,
+
+    /// Per-conversation unsent message drafts.
+    pub drafts: HashMap<ConversationId, String>,
+
+    /// Sidebar DM filter query.
+    pub dm_search: String,
+
+    /// In-chat message search state.
+    pub show_chat_search: bool,
+    pub chat_search: String,
+
+    /// Whether the right-hand Discord User Profile panel is visible.
+    pub show_profile_panel: bool,
+
+    /// Active composer reply or edit state.
+    pub replying_to: Option<ReplyingTo>,
+    pub editing: Option<EditingMessage>,
+
+    /// Transient error / info banner.
+    pub banner_message: Option<String>,
+
+    /// Requests the chat scroll area to stick/scroll to the bottom on the next frame.
+    pub scroll_to_bottom: bool,
+
+    /// Modal state + modal form buffers.
+    pub modal: ActiveModal,
+    pub new_dm_handle: String,
+    pub new_dm_display_name: String,
+    pub settings_draft: ServerConfig,
+
+    backend: Box<dyn MessagingBackend>,
+}
+
+impl AppState {
+    pub fn new(config: ServerConfig) -> Self {
+        let backend = create_backend(&config);
+        let fallback_user = User {
+            id: UserId::new("local"),
+            display_name: config.display_name.clone(),
+            handle: config.handle.clone(),
+            presence: Presence::Online,
+            status_text: None,
+            about_me: String::new(),
+            member_since: "Dec 2026".to_string(),
+            avatar_color: Rgb(88, 101, 242),
+            banner_color: Rgb(64, 78, 237),
+        };
+
+        let mut state = Self {
+            settings_draft: config.clone(),
+            config,
+            connection: ConnectionState::MockLocal,
+            current_user: fallback_user,
+            conversations: Vec::new(),
+            active_conversation_id: None,
+            drafts: HashMap::new(),
+            dm_search: String::new(),
+            show_chat_search: false,
+            chat_search: String::new(),
+            show_profile_panel: true,
+            replying_to: None,
+            editing: None,
+            banner_message: None,
+            scroll_to_bottom: true,
+            modal: ActiveModal::None,
+            new_dm_handle: String::new(),
+            new_dm_display_name: String::new(),
+            backend,
+        };
+        state.poll_backend();
+        state
+    }
+
+    /// Construct with an explicit custom backend (useful for tests or custom transports).
+    pub fn with_backend(config: ServerConfig, backend: Box<dyn MessagingBackend>) -> Self {
+        let fallback_user = User {
+            id: UserId::new("local"),
+            display_name: config.display_name.clone(),
+            handle: config.handle.clone(),
+            presence: Presence::Online,
+            status_text: None,
+            about_me: String::new(),
+            member_since: "Dec 2026".to_string(),
+            avatar_color: Rgb(88, 101, 242),
+            banner_color: Rgb(64, 78, 237),
+        };
+
+        let mut state = Self {
+            settings_draft: config.clone(),
+            config,
+            connection: ConnectionState::MockLocal,
+            current_user: fallback_user,
+            conversations: Vec::new(),
+            active_conversation_id: None,
+            drafts: HashMap::new(),
+            dm_search: String::new(),
+            show_chat_search: false,
+            chat_search: String::new(),
+            show_profile_panel: true,
+            replying_to: None,
+            editing: None,
+            banner_message: None,
+            scroll_to_bottom: true,
+            modal: ActiveModal::None,
+            new_dm_handle: String::new(),
+            new_dm_display_name: String::new(),
+            backend,
+        };
+        state.poll_backend();
+        state
+    }
+
+    pub fn has_pending_backend_activity(&self) -> bool {
+        self.backend.has_pending_activity()
+    }
+
+    /// Drain all queued backend events and apply them to client state.
+    pub fn poll_backend(&mut self) {
+        let events = self.backend.poll_events();
+        for event in events {
+            self.apply_event(event);
+        }
+    }
+
+    fn apply_event(&mut self, event: BackendEvent) {
+        match event {
+            BackendEvent::ConnectionChanged(conn) => {
+                self.connection = conn;
+            }
+            BackendEvent::SyncSnapshot {
+                current_user,
+                conversations,
+            } => {
+                self.current_user = current_user;
+                self.conversations = conversations;
+                self.sort_conversations();
+                if self.active_conversation_id.is_none() {
+                    self.active_conversation_id =
+                        self.conversations.first().map(|c| c.id.clone());
+                }
+                self.scroll_to_bottom = true;
+            }
+            BackendEvent::MessageSent {
+                conversation_id,
+                local_id,
+                message,
+            } => {
+                if let Some(conv) = self.conversation_mut(&conversation_id) {
+                    if let Some(existing) = conv.messages.iter_mut().find(|m| m.id == local_id) {
+                        *existing = message;
+                    } else {
+                        conv.messages.push(message);
+                    }
+                }
+                self.sort_conversations();
+                if self.active_conversation_id.as_ref() == Some(&conversation_id) {
+                    self.scroll_to_bottom = true;
+                }
+            }
+            BackendEvent::MessageReceived {
+                conversation_id,
+                message,
+            } => {
+                let is_active = self.active_conversation_id.as_ref() == Some(&conversation_id);
+                if let Some(conv) = self.conversation_mut(&conversation_id) {
+                    conv.messages.push(message);
+                    if !is_active {
+                        conv.unread_count += 1;
+                    }
+                }
+                self.sort_conversations();
+                if is_active {
+                    self.scroll_to_bottom = true;
+                }
+            }
+            BackendEvent::MessageEdited {
+                conversation_id,
+                message_id,
+                new_content,
+                edited_at,
+            } => {
+                if let Some(conv) = self.conversation_mut(&conversation_id) {
+                    if let Some(msg) = conv.messages.iter_mut().find(|m| m.id == message_id) {
+                        msg.content = new_content;
+                        msg.edited_at = Some(edited_at);
+                    }
+                }
+            }
+            BackendEvent::MessageDeleted {
+                conversation_id,
+                message_id,
+            } => {
+                if let Some(conv) = self.conversation_mut(&conversation_id) {
+                    conv.messages.retain(|m| m.id != message_id);
+                }
+            }
+            BackendEvent::MessageFailed {
+                conversation_id,
+                local_id,
+                error,
+            } => {
+                if let Some(conv) = self.conversation_mut(&conversation_id) {
+                    if let Some(msg) = conv.messages.iter_mut().find(|m| m.id == local_id) {
+                        msg.delivery = MessageDelivery::Failed;
+                    }
+                }
+                self.banner_message = Some(error);
+            }
+            BackendEvent::ConversationCreated(conv) => {
+                let id = conv.id.clone();
+                if !self.conversations.iter().any(|c| c.id == id) {
+                    self.conversations.insert(0, conv);
+                }
+                self.select_conversation(id);
+            }
+            BackendEvent::PeerTyping {
+                conversation_id,
+                is_typing,
+            } => {
+                if let Some(conv) = self.conversation_mut(&conversation_id) {
+                    conv.peer_typing = is_typing;
+                }
+            }
+            BackendEvent::PeerPresenceChanged { user_id, presence } => {
+                for conv in &mut self.conversations {
+                    if conv.peer.id == user_id {
+                        conv.peer.presence = presence;
+                    }
+                }
+            }
+            BackendEvent::ErrorBanner(err) => {
+                self.banner_message = Some(err);
+            }
+        }
+    }
+
+    pub fn active_conversation(&self) -> Option<&DirectConversation> {
+        let id = self.active_conversation_id.as_ref()?;
+        self.conversations.iter().find(|c| &c.id == id)
+    }
+
+    pub fn active_conversation_mut(&mut self) -> Option<&mut DirectConversation> {
+        let id = self.active_conversation_id.clone()?;
+        self.conversations.iter_mut().find(|c| c.id == id)
+    }
+
+    pub fn conversation(&self, id: &ConversationId) -> Option<&DirectConversation> {
+        self.conversations.iter().find(|c| &c.id == id)
+    }
+
+    pub fn conversation_mut(&mut self, id: &ConversationId) -> Option<&mut DirectConversation> {
+        self.conversations.iter_mut().find(|c| &c.id == id)
+    }
+
+    pub fn select_conversation(&mut self, id: ConversationId) {
+        self.active_conversation_id = Some(id.clone());
+        self.replying_to = None;
+        self.editing = None;
+        self.chat_search.clear();
+        self.scroll_to_bottom = true;
+
+        if let Some(conv) = self.conversation_mut(&id) {
+            if conv.unread_count > 0 {
+                conv.unread_count = 0;
+                self.backend
+                    .send_command(BackendCommand::MarkRead { conversation_id: id });
+            }
+        }
+    }
+
+    /// Close/hide a DM conversation from the sidebar list (like Discord's "Close DM").
+    pub fn close_conversation(&mut self, id: &ConversationId) {
+        self.conversations.retain(|c| &c.id != id);
+        if self.active_conversation_id.as_ref() == Some(id) {
+            self.active_conversation_id = self.conversations.first().map(|c| c.id.clone());
+            self.replying_to = None;
+            self.editing = None;
+        }
+    }
+
+    pub fn current_draft(&mut self) -> String {
+        match &self.active_conversation_id {
+            Some(id) => self.drafts.get(id).cloned().unwrap_or_default(),
+            None => String::new(),
+        }
+    }
+
+    pub fn set_current_draft(&mut self, text: String) {
+        if let Some(id) = self.active_conversation_id.clone() {
+            self.drafts.insert(id, text);
+        }
+    }
+
+    /// Submit either a new message or an edit to an existing message.
+    pub fn submit_composer(&mut self) {
+        let Some(conv_id) = self.active_conversation_id.clone() else {
+            return;
+        };
+
+        let raw = self.drafts.get(&conv_id).cloned().unwrap_or_default();
+        let content = raw.trim().to_string();
+        if content.is_empty() {
+            return;
+        }
+
+        if let Some(edit) = self.editing.take() {
+            self.drafts.insert(conv_id.clone(), String::new());
+            if content != edit.original_content {
+                self.backend.send_command(BackendCommand::EditMessage {
+                    conversation_id: edit.conversation_id,
+                    message_id: edit.message_id,
+                    new_content: content,
+                });
+            }
+            return;
+        }
+
+        let reply_to = self
+            .replying_to
+            .take()
+            .filter(|r| r.conversation_id == conv_id)
+            .map(|r| r.message_id);
+
+        let local_id = MessageId::random();
+        let optimistic = Message {
+            id: local_id.clone(),
+            conversation_id: conv_id.clone(),
+            sender_id: self.current_user.id.clone(),
+            content: content.clone(),
+            created_at: Utc::now(),
+            edited_at: None,
+            reply_to: reply_to.clone(),
+            delivery: MessageDelivery::Sending,
+        };
+
+        if let Some(conv) = self.conversation_mut(&conv_id) {
+            conv.messages.push(optimistic);
+        }
+        self.drafts.insert(conv_id.clone(), String::new());
+        self.scroll_to_bottom = true;
+
+        self.backend.send_command(BackendCommand::SendMessage {
+            conversation_id: conv_id,
+            local_id,
+            content,
+            reply_to,
+        });
+    }
+
+    pub fn start_reply(&mut self, conversation_id: ConversationId, message: &Message) {
+        let author_name = if message.sender_id == self.current_user.id {
+            self.current_user.display_name.clone()
+        } else {
+            self.conversation(&conversation_id)
+                .map(|c| c.peer.display_name.clone())
+                .unwrap_or_else(|| "User".to_string())
+        };
+        let preview = truncate_preview(&message.content, 80);
+        self.editing = None;
+        self.replying_to = Some(ReplyingTo {
+            conversation_id,
+            message_id: message.id.clone(),
+            author_name,
+            preview,
+        });
+    }
+
+    pub fn start_edit(&mut self, conversation_id: ConversationId, message: &Message) {
+        if message.sender_id != self.current_user.id {
+            return;
+        }
+        self.replying_to = None;
+        self.editing = Some(EditingMessage {
+            conversation_id: conversation_id.clone(),
+            message_id: message.id.clone(),
+            original_content: message.content.clone(),
+        });
+        self.drafts.insert(conversation_id, message.content.clone());
+    }
+
+    pub fn cancel_composer_mode(&mut self) {
+        if let Some(edit) = self.editing.take() {
+            self.drafts.insert(edit.conversation_id, String::new());
+        }
+        self.replying_to = None;
+    }
+
+    pub fn delete_message(&mut self, conversation_id: ConversationId, message_id: MessageId) {
+        self.backend.send_command(BackendCommand::DeleteMessage {
+            conversation_id,
+            message_id,
+        });
+    }
+
+    pub fn start_new_dm(&mut self, handle: String, display_name: Option<String>) {
+        let normalized = handle.trim().trim_start_matches('@').to_lowercase();
+        if normalized.is_empty() {
+            self.banner_message = Some("Enter a username handle to start a DM.".to_string());
+            return;
+        }
+
+        // If a DM with this handle already exists, jump right to it.
+        if let Some(existing) = self
+            .conversations
+            .iter()
+            .find(|c| c.peer.handle.eq_ignore_ascii_case(&normalized))
+            .map(|c| c.id.clone())
+        {
+            self.select_conversation(existing);
+            self.modal = ActiveModal::None;
+            self.new_dm_handle.clear();
+            self.new_dm_display_name.clear();
+            return;
+        }
+
+        self.backend.send_command(BackendCommand::StartConversation {
+            handle: normalized,
+            display_name,
+        });
+        self.modal = ActiveModal::None;
+        self.new_dm_handle.clear();
+        self.new_dm_display_name.clear();
+    }
+
+    pub fn set_presence(&mut self, presence: Presence) {
+        self.current_user.presence = presence;
+        self.backend
+            .send_command(BackendCommand::SetPresence { presence });
+    }
+
+    pub fn open_settings_modal(&mut self) {
+        self.settings_draft = self.config.clone();
+        self.modal = ActiveModal::ServerSettings;
+    }
+
+    pub fn apply_server_settings(&mut self) {
+        let new_config = self.settings_draft.clone();
+        let mode_changed = new_config.mode != self.config.mode;
+        self.config = new_config.clone();
+        self.banner_message = None;
+
+        if mode_changed {
+            self.conversations.clear();
+            self.active_conversation_id = None;
+            self.replying_to = None;
+            self.editing = None;
+            self.backend = create_backend(&new_config);
+            self.poll_backend();
+        } else {
+            self.current_user.display_name = if new_config.display_name.trim().is_empty() {
+                "You".to_string()
+            } else {
+                new_config.display_name.clone()
+            };
+            self.current_user.handle = if new_config.handle.trim().is_empty() {
+                "you".to_string()
+            } else {
+                new_config.handle.trim_start_matches('@').to_string()
+            };
+            self.backend
+                .send_command(BackendCommand::Reconnect { config: new_config });
+            self.poll_backend();
+        }
+
+        self.modal = ActiveModal::None;
+    }
+
+    pub fn total_unread(&self) -> u32 {
+        self.conversations.iter().map(|c| c.unread_count).sum()
+    }
+
+    fn sort_conversations(&mut self) {
+        self.conversations.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.last_activity().cmp(&a.last_activity()))
+                .then_with(|| a.peer.display_name.cmp(&b.peer.display_name))
+        });
+    }
+}
+
+pub fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let single_line: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let mut cut: String = single_line.chars().take(max_chars.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    }
+}

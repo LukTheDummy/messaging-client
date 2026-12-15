@@ -1,0 +1,12 @@
+[package]
+name = "messaging-client"
+version = "0.1.0"
+edition = "2021"
+description = "Discord-inspired 1:1 desktop messaging client in pure Rust"
+
+[dependencies]
+eframe = "0.31.1"
+egui = "0.31.1"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }

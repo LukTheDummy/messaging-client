@@ -1,12 +1,14 @@
-use std::sync::{Arc, Mutex};
+use std::net::IpAddr;
+use std::ops::Deref;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use messaging_protocol::{
-    normalize_handle, WireAttachment, WireAttachmentKind, WireConversation, WireMessage,
-    WireMessageDelivery, WirePresence, WireRgb, WireUser, MAX_BIO_LEN, MAX_MESSAGE_LEN,
-    MAX_PROFILE_IMAGE_LEN,
+    normalize_handle, BannedIpEntry, BannedUserEntry, WireAttachment, WireAttachmentKind,
+    WireConversation, WireMessage, WireMessageDelivery, WirePresence, WireRgb, WireUser,
+    MAX_BIO_LEN, MAX_MESSAGE_LEN, MAX_PROFILE_IMAGE_LEN,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -17,6 +19,8 @@ pub enum DbError {
     Forbidden(String),
     NotFound(String),
     Conflict(String),
+    TooManyRequests(String),
+    ServiceUnavailable(String),
     Internal(String),
 }
 
@@ -28,6 +32,8 @@ impl std::fmt::Display for DbError {
             | DbError::Forbidden(m)
             | DbError::NotFound(m)
             | DbError::Conflict(m)
+            | DbError::TooManyRequests(m)
+            | DbError::ServiceUnavailable(m)
             | DbError::Internal(m) => f.write_str(m),
         }
     }
@@ -110,9 +116,115 @@ fn validate_profile_image_opt(opt: Option<&str>) -> Result<Option<String>, DbErr
     Ok(Some(trimmed.to_string()))
 }
 
+fn ban_message(reason: Option<String>) -> String {
+    match reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()) {
+        Some(r) => format!("Account is banned: {r}"),
+        None => "Account is banned from this server".to_string(),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AdminUserRow {
+    pub user: WireUser,
+    pub registered: bool,
+    pub ban_reason: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerDbStats {
+    pub total_users: usize,
+    pub registered_users: usize,
+    pub total_conversations: usize,
+    pub total_messages: usize,
+    pub banned_users: usize,
+    pub banned_ips: usize,
+}
+
+const READER_POOL_SIZE: usize = 4;
+
+struct ReaderPool {
+    conns: Mutex<Vec<Connection>>,
+    avail: Condvar,
+}
+
+impl ReaderPool {
+    fn open(path: &str, count: usize) -> Result<Self, DbError> {
+        let mut conns = Vec::with_capacity(count);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        for _ in 0..count {
+            let conn = Connection::open_with_flags(path, flags)?;
+            conn.execute_batch(
+                "
+                PRAGMA query_only = ON;
+                PRAGMA busy_timeout = 10000;
+                PRAGMA temp_store = MEMORY;
+                PRAGMA cache_size = -8000;
+                ",
+            )?;
+            conns.push(conn);
+        }
+        Ok(Self {
+            conns: Mutex::new(conns),
+            avail: Condvar::new(),
+        })
+    }
+
+    fn acquire(&self) -> ReaderGuard<'_> {
+        let mut guard = self.conns.lock().expect("reader pool mutex poisoned");
+        while guard.is_empty() {
+            guard = self.avail.wait(guard).expect("reader pool condvar poisoned");
+        }
+        let conn = guard.pop().expect("non-empty reader pool");
+        ReaderGuard {
+            pool: self,
+            conn: Some(conn),
+        }
+    }
+}
+
+struct ReaderGuard<'a> {
+    pool: &'a ReaderPool,
+    conn: Option<Connection>,
+}
+
+impl Deref for ReaderGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("reader guard missing connection")
+    }
+}
+
+impl Drop for ReaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let mut guard = self.pool.conns.lock().expect("reader pool mutex poisoned");
+            guard.push(conn);
+            self.pool.avail.notify_one();
+        }
+    }
+}
+
+enum ReadConnGuard<'a> {
+    Pooled(ReaderGuard<'a>),
+    Writer(MutexGuard<'a, Connection>),
+}
+
+impl Deref for ReadConnGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            ReadConnGuard::Pooled(g) => g,
+            ReadConnGuard::Writer(g) => g,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    readers: Option<Arc<ReaderPool>>,
 }
 
 impl Database {
@@ -122,10 +234,14 @@ impl Database {
         } else {
             Connection::open(path)?
         };
-        let db = Self {
+        let mut db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: None,
         };
         db.init_schema()?;
+        if path != ":memory:" {
+            db.readers = Some(Arc::new(ReaderPool::open(path, READER_POOL_SIZE)?));
+        }
         Ok(db)
     }
 
@@ -133,13 +249,23 @@ impl Database {
         Self::open(":memory:")
     }
 
+    fn read_conn(&self) -> ReadConnGuard<'_> {
+        match &self.readers {
+            Some(pool) => ReadConnGuard::Pooled(pool.acquire()),
+            None => ReadConnGuard::Writer(self.conn.lock().expect("db mutex poisoned")),
+        }
+    }
+
     fn init_schema(&self) -> Result<(), DbError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
+            PRAGMA busy_timeout = 10000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16000;
 
             CREATE TABLE IF NOT EXISTS users (
                 id TEXT PRIMARY KEY,
@@ -194,6 +320,19 @@ impl Database {
                 edited_at TEXT,
                 reply_to TEXT,
                 attachments_json TEXT NOT NULL DEFAULT '[]'
+            );
+
+            CREATE TABLE IF NOT EXISTS banned_users (
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                handle TEXT NOT NULL,
+                reason TEXT,
+                banned_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS banned_ips (
+                ip TEXT PRIMARY KEY,
+                reason TEXT,
+                banned_at TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_messages_conv_created
@@ -457,6 +596,20 @@ impl Database {
         })
     }
 
+    fn fetch_ban_reason_conn(
+        conn: &Connection,
+        user_id: &str,
+    ) -> Result<Option<Option<String>>, DbError> {
+        let res = conn
+            .query_row(
+                "SELECT reason FROM banned_users WHERE user_id = ?1",
+                params![user_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        Ok(res)
+    }
+
     pub fn verify_login(
         &self,
         raw_handle: &str,
@@ -464,12 +617,21 @@ impl Database {
         verify_fn: fn(&str, &str) -> bool,
     ) -> Result<WireUser, DbError> {
         let handle = normalize_handle(raw_handle).map_err(DbError::BadRequest)?;
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let Some((user, pw_hash)) = Self::fetch_user_by_handle_conn(&conn, &handle)? else {
-            return Err(DbError::Unauthorized(
-                "Invalid handle or password".to_string(),
-            ));
+        let (user, pw_hash, ban_reason) = {
+            let conn = self.read_conn();
+            let row = Self::fetch_user_by_handle_conn(&conn, &handle)?;
+            let Some((user, pw_hash)) = row else {
+                return Err(DbError::Unauthorized(
+                    "Invalid handle or password".to_string(),
+                ));
+            };
+            let ban_reason = Self::fetch_ban_reason_conn(&conn, &user.id)?;
+            (user, pw_hash, ban_reason)
         };
+        // DB lock/reader guard is released before Argon2 verification.
+        if let Some(reason) = ban_reason {
+            return Err(DbError::Forbidden(ban_message(reason)));
+        }
         let Some(stored_hash) = pw_hash else {
             return Err(DbError::Unauthorized(
                 "Account is not password-registered yet; call POST /api/auth/register first"
@@ -497,7 +659,7 @@ impl Database {
         &self,
         token_hash: &str,
     ) -> Result<Option<WireUser>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = self.read_conn();
         Self::find_user_by_session_token_conn(&conn, token_hash)
     }
 
@@ -505,29 +667,40 @@ impl Database {
         conn: &Connection,
         token_hash: &str,
     ) -> Result<Option<WireUser>, DbError> {
-        let user = conn
+        let row = conn
             .query_row(
                 "SELECT u.id, u.handle, u.display_name, u.preferred_presence, u.status_text,
                         u.about_me, u.member_since, u.avatar_r, u.avatar_g, u.avatar_b,
-                        u.banner_r, u.banner_g, u.banner_b, u.avatar_image, u.banner_image
+                        u.banner_r, u.banner_g, u.banner_b, u.avatar_image, u.banner_image,
+                        b.user_id AS banned_user_id, b.reason AS ban_reason
                  FROM sessions s
                  JOIN users u ON u.id = s.user_id
+                 LEFT JOIN banned_users b ON b.user_id = u.id
                  WHERE s.token_hash = ?1",
                 params![token_hash],
-                Self::row_to_user,
+                |row| {
+                    let user = Self::row_to_user(row)?;
+                    let banned_id: Option<String> = row.get("banned_user_id")?;
+                    let ban_reason: Option<String> = row.get("ban_reason")?;
+                    Ok((user, banned_id.is_some(), ban_reason))
+                },
             )
             .optional()?;
-        Ok(user)
+        match row {
+            None => Ok(None),
+            Some((_, true, reason)) => Err(DbError::Forbidden(ban_message(reason))),
+            Some((user, false, _)) => Ok(Some(user)),
+        }
     }
 
     pub fn find_user_by_handle(&self, raw_handle: &str) -> Result<Option<WireUser>, DbError> {
         let handle = normalize_handle(raw_handle).map_err(DbError::BadRequest)?;
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = self.read_conn();
         Ok(Self::fetch_user_by_handle_conn(&conn, &handle)?.map(|(u, _)| u))
     }
 
     pub fn list_users(&self, query: Option<&str>, limit: usize) -> Result<Vec<WireUser>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = self.read_conn();
         let capped = limit.clamp(1, 200) as i64;
         let q_clean = query.map(str::trim).filter(|s| !s.is_empty());
 
@@ -622,6 +795,9 @@ impl Database {
         let user = if let Some((mut existing, pw_hash)) =
             Self::fetch_user_by_handle_conn(&tx, &handle)?
         {
+            if let Some(reason) = Self::fetch_ban_reason_conn(&tx, &existing.id)? {
+                return Err(DbError::Forbidden(ban_message(reason)));
+            }
             if pw_hash.is_some() {
                 return Err(DbError::Unauthorized(format!(
                     "Handle '@{handle}' is password-protected; provide a valid auth token"
@@ -919,7 +1095,7 @@ impl Database {
         viewer_id: &str,
         max_history: usize,
     ) -> Result<Option<WireConversation>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = self.read_conn();
         Self::load_conversation_for_user_conn(&conn, conversation_id, viewer_id, max_history)
     }
 
@@ -928,7 +1104,7 @@ impl Database {
         viewer_id: &str,
         max_history: usize,
     ) -> Result<Vec<WireConversation>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT c.id
              FROM conversations c
@@ -964,7 +1140,7 @@ impl Database {
     }
 
     pub fn list_peer_user_ids(&self, user_id: &str) -> Result<Vec<String>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT DISTINCT CASE WHEN user_a_id = ?1 THEN user_b_id ELSE user_a_id END AS peer_id
              FROM conversations
@@ -983,7 +1159,7 @@ impl Database {
         conversation_id: &str,
         requester_id: &str,
     ) -> Result<String, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = self.read_conn();
         let row: Option<(String, String)> = conn
             .query_row(
                 "SELECT user_a_id, user_b_id FROM conversations WHERE id = ?1",
@@ -1304,7 +1480,7 @@ impl Database {
         limit: usize,
         before_message_id: Option<&str>,
     ) -> Result<Vec<WireMessage>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = self.read_conn();
         let participants: Option<(String, String)> = conn
             .query_row(
                 "SELECT user_a_id, user_b_id FROM conversations WHERE id = ?1",
@@ -1650,6 +1826,197 @@ impl Database {
 
         tx.commit()?;
         Ok(true)
+    }
+
+    pub fn is_user_banned(&self, user_id: &str) -> Result<Option<Option<String>>, DbError> {
+        let conn = self.read_conn();
+        Self::fetch_ban_reason_conn(&conn, user_id)
+    }
+
+    pub fn ban_user_by_handle(
+        &self,
+        raw_handle: &str,
+        reason: Option<&str>,
+    ) -> Result<BannedUserEntry, DbError> {
+        let handle = normalize_handle(raw_handle).map_err(DbError::BadRequest)?;
+        let clean_reason = non_empty_trimmed(reason);
+        let now = Utc::now();
+        let now_str = fmt_ts(now);
+
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let Some((user, _)) = Self::fetch_user_by_handle_conn(&tx, &handle)? else {
+            return Err(DbError::NotFound(format!("User '@{handle}' not found")));
+        };
+
+        tx.execute(
+            "INSERT INTO banned_users (user_id, handle, reason, banned_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(user_id) DO UPDATE SET
+                 handle = excluded.handle,
+                 reason = excluded.reason,
+                 banned_at = excluded.banned_at",
+            params![user.id, user.handle, clean_reason, now_str],
+        )?;
+        tx.execute("DELETE FROM sessions WHERE user_id = ?1", params![user.id])?;
+        tx.commit()?;
+
+        Ok(BannedUserEntry {
+            user_id: user.id,
+            handle: user.handle,
+            reason: clean_reason,
+            banned_at: now,
+        })
+    }
+
+    pub fn unban_user_by_handle(&self, raw_handle: &str) -> Result<bool, DbError> {
+        let handle = normalize_handle(raw_handle).map_err(DbError::BadRequest)?;
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let deleted = conn.execute(
+            "DELETE FROM banned_users WHERE handle = ?1",
+            params![handle],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn list_banned_users(&self) -> Result<Vec<BannedUserEntry>, DbError> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT user_id, handle, reason, banned_at
+             FROM banned_users
+             ORDER BY banned_at DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let ts_raw: String = row.get("banned_at")?;
+            out.push(BannedUserEntry {
+                user_id: row.get("user_id")?,
+                handle: row.get("handle")?,
+                reason: row.get("reason")?,
+                banned_at: parse_ts(&ts_raw)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn ban_ip(&self, ip: IpAddr, reason: Option<&str>) -> Result<BannedIpEntry, DbError> {
+        let ip_str = ip.to_string();
+        let clean_reason = non_empty_trimmed(reason);
+        let now = Utc::now();
+        let now_str = fmt_ts(now);
+
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO banned_ips (ip, reason, banned_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(ip) DO UPDATE SET
+                 reason = excluded.reason,
+                 banned_at = excluded.banned_at",
+            params![ip_str, clean_reason, now_str],
+        )?;
+
+        Ok(BannedIpEntry {
+            ip: ip_str,
+            reason: clean_reason,
+            banned_at: now,
+        })
+    }
+
+    pub fn unban_ip(&self, ip: IpAddr) -> Result<bool, DbError> {
+        let ip_str = ip.to_string();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let deleted = conn.execute("DELETE FROM banned_ips WHERE ip = ?1", params![ip_str])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn list_banned_ips(&self) -> Result<Vec<BannedIpEntry>, DbError> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT ip, reason, banned_at
+             FROM banned_ips
+             ORDER BY banned_at DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let ts_raw: String = row.get("banned_at")?;
+            out.push(BannedIpEntry {
+                ip: row.get("ip")?,
+                reason: row.get("reason")?,
+                banned_at: parse_ts(&ts_raw)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn server_db_stats(&self) -> Result<ServerDbStats, DbError> {
+        let conn = self.read_conn();
+        let total_users: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        let registered_users: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE password_hash IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let total_conversations: i64 =
+            conn.query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))?;
+        let total_messages: i64 =
+            conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        let banned_users: i64 =
+            conn.query_row("SELECT COUNT(*) FROM banned_users", [], |r| r.get(0))?;
+        let banned_ips: i64 =
+            conn.query_row("SELECT COUNT(*) FROM banned_ips", [], |r| r.get(0))?;
+
+        Ok(ServerDbStats {
+            total_users: total_users.max(0) as usize,
+            registered_users: registered_users.max(0) as usize,
+            total_conversations: total_conversations.max(0) as usize,
+            total_messages: total_messages.max(0) as usize,
+            banned_users: banned_users.max(0) as usize,
+            banned_ips: banned_ips.max(0) as usize,
+        })
+    }
+
+    /// Lists users with registration status and optional ban info.
+    pub fn list_admin_users(&self, limit: usize) -> Result<Vec<AdminUserRow>, DbError> {
+        let conn = self.read_conn();
+        let capped = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT u.id, u.handle, u.display_name, u.preferred_presence, u.status_text, u.about_me,
+                    u.member_since, u.avatar_r, u.avatar_g, u.avatar_b, u.banner_r, u.banner_g, u.banner_b,
+                    u.avatar_image, u.banner_image,
+                    (u.password_hash IS NOT NULL) AS is_registered,
+                    b.user_id AS banned_user_id,
+                    b.reason AS ban_reason
+             FROM users u
+             LEFT JOIN banned_users b ON b.user_id = u.id
+             ORDER BY u.handle ASC
+             LIMIT ?1",
+        )?;
+        let mut rows = stmt.query(params![capped])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let user = Self::row_to_user(row)?;
+            let registered: i64 = row.get("is_registered")?;
+            let banned_id: Option<String> = row.get("banned_user_id")?;
+            let ban_reason_col: Option<String> = row.get("ban_reason")?;
+            let ban_reason = banned_id.map(|_| ban_reason_col);
+            out.push(AdminUserRow {
+                user,
+                registered: registered != 0,
+                ban_reason,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn checkpoint_wal(&self) -> Result<(i64, i64, i64), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let res = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        Ok(res)
     }
 }
 

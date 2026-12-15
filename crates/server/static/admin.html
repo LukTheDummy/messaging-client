@@ -1,0 +1,724 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Relay Server — Admin Dashboard</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%235865F2'/><text x='16' y='21' text-anchor='middle' fill='white' font-family='sans-serif' font-size='15' font-weight='bold'>R</text></svg>" />
+  <style>
+    :root {
+      --bg-rail: #1E1F22;
+      --bg-sidebar: #2B2D31;
+      --bg-card: #232428;
+      --bg-chat: #313338;
+      --bg-input: #383A40;
+      --blurple: #5865F2;
+      --blurple-hover: #4752C4;
+      --green: #23A55A;
+      --amber: #F0B232;
+      --danger: #DA373C;
+      --text-primary: #F2F3F5;
+      --text-normal: #DBDEE1;
+      --text-secondary: #B5BAC1;
+      --text-muted: #949BA4;
+      --divider: #3F4147;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg-rail);
+      color: var(--text-normal);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    .container {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 20px;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--bg-sidebar);
+      border: 1px solid var(--divider);
+      border-radius: 10px;
+      padding: 14px 18px;
+      margin-bottom: 18px;
+    }
+    .title-row { display: flex; align-items: center; gap: 10px; }
+    .logo {
+      width: 34px; height: 34px; border-radius: 8px;
+      background: var(--blurple); color: #fff;
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 800; font-size: 16px;
+    }
+    h1 { margin: 0; font-size: 18px; color: var(--text-primary); }
+    h2 { margin: 0 0 12px; font-size: 15px; color: var(--text-primary); }
+    .muted { color: var(--text-muted); font-size: 12.5px; }
+    .mono { font-family: var(--font-mono); font-size: 12.5px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    }
+    .badge.ok { background: rgba(35, 165, 90, 0.2); color: #6be39c; }
+    .badge.warn { background: rgba(240, 178, 50, 0.2); color: #ffd166; }
+    .badge.bad { background: rgba(218, 55, 60, 0.2); color: #ff8b8e; }
+    .btn {
+      border: none; border-radius: 6px; padding: 7px 13px;
+      font-size: 13px; font-weight: 600; cursor: pointer;
+      background: var(--bg-input); color: var(--text-primary);
+    }
+    .btn:hover { filter: brightness(1.12); }
+    .btn-primary { background: var(--blurple); color: #fff; }
+    .btn-primary:hover { background: var(--blurple-hover); }
+    .btn-danger { background: var(--danger); color: #fff; }
+    .btn-sm { padding: 4px 9px; font-size: 12px; }
+    .toolbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .grid-stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .stat-card {
+      background: var(--bg-sidebar);
+      border: 1px solid var(--divider);
+      border-radius: 8px;
+      padding: 13px 15px;
+    }
+    .stat-label { color: var(--text-muted); font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-value { color: var(--text-primary); font-size: 22px; font-weight: 700; margin-top: 4px; }
+    .stat-sub { color: var(--text-secondary); font-size: 12px; margin-top: 2px; }
+    .grid-two {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+    .panel {
+      background: var(--bg-sidebar);
+      border: 1px solid var(--divider);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 18px;
+    }
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 10px;
+    }
+    label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-secondary); }
+    input[type="text"], input[type="number"], input[type="password"] {
+      width: 100%;
+      background: var(--bg-rail);
+      border: 1px solid var(--divider);
+      border-radius: 6px;
+      padding: 8px 10px;
+      color: var(--text-primary);
+      font-size: 13px;
+    }
+    .check-row {
+      display: flex; align-items: center; gap: 8px;
+      padding: 6px 0; color: var(--text-normal); font-size: 13px;
+    }
+    .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .kv-list { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; font-size: 13px; }
+    .kv-key { color: var(--text-muted); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--divider); }
+    th { color: var(--text-muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .table-wrap { overflow-x: auto; }
+    .login-wrap {
+      max-width: 420px; margin: 90px auto;
+      background: var(--bg-sidebar); border: 1px solid var(--divider);
+      border-radius: 10px; padding: 24px;
+    }
+    .banner {
+      padding: 10px 14px; border-radius: 8px; margin-bottom: 14px;
+      font-size: 13px; display: none;
+    }
+    .banner.show { display: block; }
+    .banner.err { background: rgba(218, 55, 60, 0.18); border: 1px solid rgba(218, 55, 60, 0.5); color: #ffb3b5; }
+    .banner.info { background: rgba(88, 101, 242, 0.2); border: 1px solid rgba(88, 101, 242, 0.5); color: #d5d9ff; }
+    a { color: #00A8FC; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div id="login-view" class="login-wrap" style="display:none;">
+    <div class="title-row" style="margin-bottom: 12px;">
+      <div class="logo">R</div>
+      <div>
+        <h1>Relay Admin Dashboard</h1>
+        <div class="muted">Enter your <span class="mono">RELAY_ADMIN_TOKEN</span></div>
+      </div>
+    </div>
+    <div id="login-err" class="banner err"></div>
+    <form id="login-form">
+      <label class="field" style="margin-bottom: 12px;">
+        <span>Admin Bearer Token</span>
+        <input id="token-input" type="password" placeholder="relay_admin_..." autocomplete="current-password" required />
+      </label>
+      <div class="row" style="justify-content: space-between;">
+        <a href="./">← Back to Relay Web Client</a>
+        <button type="submit" class="btn btn-primary">Sign In</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="app-view" class="container" style="display:none;">
+    <div class="topbar">
+      <div class="title-row">
+        <div class="logo">R</div>
+        <div>
+          <h1 id="srv-title">Relay Server</h1>
+          <div class="muted" id="srv-subtitle">Loading status...</div>
+        </div>
+        <span id="srv-badge" class="badge ok">Online</span>
+      </div>
+      <div class="toolbar-actions">
+        <label class="check-row" style="padding:0 6px;">
+          <input id="auto-refresh" type="checkbox" checked />
+          <span>Auto-refresh (3s)</span>
+        </label>
+        <button id="refresh-btn" class="btn">Refresh</button>
+        <a href="./" class="btn">Web Client</a>
+        <button id="logout-btn" class="btn">Sign Out</button>
+      </div>
+    </div>
+
+    <div id="dash-banner" class="banner"></div>
+
+    <div class="grid-stats">
+      <div class="stat-card">
+        <div class="stat-label">Online Users</div>
+        <div class="stat-value" id="st-online">0</div>
+        <div class="stat-sub" id="st-online-peak">Peak: 0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">WS Connections</div>
+        <div class="stat-value" id="st-conns">0</div>
+        <div class="stat-sub" id="st-conns-sub">Max: 0 · Pending: 0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Messages Routed</div>
+        <div class="stat-value" id="st-msgs">0</div>
+        <div class="stat-sub" id="st-msgs-db">Stored in DB: 0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Admissions</div>
+        <div class="stat-value" id="st-accepted">0</div>
+        <div class="stat-sub" id="st-rejected">Rejected: 0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Users &amp; Bans</div>
+        <div class="stat-value" id="st-users">0</div>
+        <div class="stat-sub" id="st-bans-sub">Banned: 0 users · 0 IPs</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Uptime</div>
+        <div class="stat-value" id="st-uptime">0s</div>
+        <div class="stat-sub" id="st-version">v0.1.0</div>
+      </div>
+    </div>
+
+    <div class="grid-two">
+      <div class="panel" style="margin-bottom:0;">
+        <h2>Port Forwarding &amp; Network Diagnostics</h2>
+        <div class="kv-list" id="net-info"></div>
+        <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--divider);">
+          <div class="row" style="margin-bottom:10px;">
+            <input id="broadcast-msg" type="text" placeholder="Broadcast notice to all connected clients..." style="flex:1; min-width:200px;" />
+            <button id="broadcast-btn" class="btn btn-primary">Broadcast</button>
+          </div>
+          <div class="row" style="justify-content: space-between;">
+            <span class="muted">Flush SQLite WAL frames back into main database file</span>
+            <button id="checkpoint-btn" class="btn">Checkpoint WAL</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel" style="margin-bottom:0;">
+        <h2>Live Server Configuration</h2>
+        <form id="cfg-form">
+          <div class="form-grid">
+            <label class="field">
+              <span>Server Name</span>
+              <input id="cfg-name" type="text" required />
+            </label>
+            <label class="field">
+              <span>Public URL (optional)</span>
+              <input id="cfg-public-url" type="text" placeholder="wss://example.com:8080/ws" />
+            </label>
+            <label class="field">
+              <span>Max Connections</span>
+              <input id="cfg-max-conn" type="number" min="1" required />
+            </label>
+            <label class="field">
+              <span>Max Per IP</span>
+              <input id="cfg-max-ip" type="number" min="1" required />
+            </label>
+            <label class="field">
+              <span>Max Per User</span>
+              <input id="cfg-max-user" type="number" min="1" required />
+            </label>
+            <label class="field">
+              <span>Maintenance Reason</span>
+              <input id="cfg-maint-reason" type="text" placeholder="Scheduled restart..." />
+            </label>
+          </div>
+          <div class="row" style="margin-top:10px; justify-content: space-between;">
+            <div class="row">
+              <label class="check-row"><input id="cfg-reg-open" type="checkbox" /> Registration Open</label>
+              <label class="check-row"><input id="cfg-maint-mode" type="checkbox" /> Maintenance Mode</label>
+            </div>
+            <button type="submit" class="btn btn-primary">Save Configuration</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Active WebSocket Connections (<span id="conn-count">0</span>)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>User</th>
+              <th>Presence</th>
+              <th>Remote IP</th>
+              <th>Frames</th>
+              <th>Connected</th>
+              <th>Last Activity</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="conns-body"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid-two">
+      <div class="panel" style="margin-bottom:0;">
+        <h2>Users (<span id="users-count">0</span>)</h2>
+        <div class="table-wrap" style="max-height:360px; overflow-y:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Handle</th>
+                <th>Status</th>
+                <th>Conns</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="users-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel" style="margin-bottom:0;">
+        <h2>Bans (Users &amp; IPs)</h2>
+        <form id="ban-ip-form" class="row" style="margin-bottom:12px;">
+          <input id="ban-ip-input" type="text" placeholder="IP address (e.g. 203.0.113.5)" style="flex:1; min-width:150px;" required />
+          <input id="ban-ip-reason" type="text" placeholder="Reason (optional)" style="flex:1; min-width:120px;" />
+          <button type="submit" class="btn btn-danger">Ban IP</button>
+        </form>
+        <div class="table-wrap" style="max-height:310px; overflow-y:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Type</th>
+                <th>Target</th>
+                <th>Reason</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="bans-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const TOKEN_KEY = 'relay_admin_token';
+    let adminToken = sessionStorage.getItem(TOKEN_KEY) || '';
+    let refreshTimer = null;
+
+    function esc(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function fmtUptime(secs) {
+      const d = Math.floor(secs / 86400);
+      const h = Math.floor((secs % 86400) / 3600);
+      const m = Math.floor((secs % 3600) / 60);
+      const s = secs % 60;
+      if (d > 0) return `${d}d ${h}h ${m}m`;
+      if (h > 0) return `${h}h ${m}m ${s}s`;
+      if (m > 0) return `${m}m ${s}s`;
+      return `${s}s`;
+    }
+
+    function fmtTime(iso) {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      return isNaN(d.getTime()) ? String(iso) : d.toLocaleTimeString();
+    }
+
+    function showBanner(msg, kind = 'info') {
+      const el = document.getElementById('dash-banner');
+      el.textContent = msg;
+      el.className = `banner show ${kind}`;
+    }
+
+    function clearBanner() {
+      const el = document.getElementById('dash-banner');
+      el.className = 'banner';
+    }
+
+    async function api(path, options = {}) {
+      const headers = Object.assign({}, options.headers || {}, {
+        'Authorization': `Bearer ${adminToken}`
+      });
+      if (options.body && !headers['Content-Type']) {
+        headers['Content-Type'] = 'application/json';
+      }
+      const resp = await fetch(path, Object.assign({}, options, { headers }));
+      const text = await resp.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch (_) {}
+      if (!resp.ok) {
+        const msg = (data && data.error) ? data.error : `HTTP ${resp.status}`;
+        const err = new Error(msg);
+        err.status = resp.status;
+        throw err;
+      }
+      return data;
+    }
+
+    function showLogin(errMsg = '') {
+      document.getElementById('login-view').style.display = 'block';
+      document.getElementById('app-view').style.display = 'none';
+      const errEl = document.getElementById('login-err');
+      if (errMsg) {
+        errEl.textContent = errMsg;
+        errEl.classList.add('show');
+      } else {
+        errEl.classList.remove('show');
+      }
+      stopAutoRefresh();
+    }
+
+    function showDashboard() {
+      document.getElementById('login-view').style.display = 'none';
+      document.getElementById('app-view').style.display = 'block';
+      startAutoRefresh();
+    }
+
+    function populateConfigForm(cfg) {
+      const activeId = document.activeElement ? document.activeElement.id : '';
+      if (!activeId.startsWith('cfg-')) {
+        document.getElementById('cfg-name').value = cfg.server_name || '';
+        document.getElementById('cfg-public-url').value = cfg.public_url || '';
+        document.getElementById('cfg-max-conn').value = cfg.max_connections;
+        document.getElementById('cfg-max-ip').value = cfg.max_connections_per_ip;
+        document.getElementById('cfg-max-user').value = cfg.max_connections_per_user;
+        document.getElementById('cfg-reg-open').checked = !!cfg.registration_open;
+        document.getElementById('cfg-maint-mode').checked = !!cfg.maintenance_mode;
+        document.getElementById('cfg-maint-reason').value = cfg.maintenance_reason || '';
+      }
+    }
+
+    async function refreshAll() {
+      try {
+        const [status, conns, users, bans] = await Promise.all([
+          api('./api/admin/status'),
+          api('./api/admin/connections'),
+          api('./api/admin/users?limit=200'),
+          api('./api/admin/bans'),
+        ]);
+
+        document.getElementById('srv-title').textContent = status.config.server_name;
+        document.getElementById('srv-subtitle').textContent =
+          `Bind: ${status.bind_addr}` + (status.lan_ip ? ` · LAN IP: ${status.lan_ip}` : '');
+
+        const badge = document.getElementById('srv-badge');
+        if (status.config.maintenance_mode) {
+          badge.textContent = 'Maintenance Mode';
+          badge.className = 'badge warn';
+        } else {
+          badge.textContent = 'Accepting Connections';
+          badge.className = 'badge ok';
+        }
+
+        document.getElementById('st-online').textContent = status.online_users;
+        document.getElementById('st-online-peak').textContent = `Peak: ${status.peak_online_users}`;
+        document.getElementById('st-conns').textContent = `${status.active_connections}`;
+        document.getElementById('st-conns-sub').textContent =
+          `Max: ${status.config.max_connections} · Pending: ${status.pending_connections} · Peak: ${status.peak_connections}`;
+        document.getElementById('st-msgs').textContent = status.total_messages_routed;
+        document.getElementById('st-msgs-db').textContent =
+          `Stored in DB: ${status.total_messages} (${status.total_conversations} DMs)`;
+        document.getElementById('st-accepted').textContent = status.total_connections_accepted;
+        document.getElementById('st-rejected').textContent = `Rejected: ${status.total_connections_rejected}`;
+        document.getElementById('st-users').textContent = `${status.total_users}`;
+        document.getElementById('st-bans-sub').textContent =
+          `${status.registered_users} registered · Banned: ${status.banned_users} users, ${status.banned_ips} IPs`;
+        document.getElementById('st-uptime').textContent = fmtUptime(status.uptime_secs);
+        document.getElementById('st-version').textContent = `v${status.version}`;
+
+        const port = status.bind_addr.split(':').pop() || '8080';
+        const forwardTarget = status.lan_ip ? `${status.lan_ip}:${port}` : status.bind_addr;
+        document.getElementById('net-info').innerHTML = `
+          <div class="kv-key">Bind Address</div><div class="mono">${esc(status.bind_addr)}</div>
+          <div class="kv-key">Detected LAN IP</div><div class="mono">${esc(status.lan_ip || 'Unavailable')}</div>
+          <div class="kv-key">Port Forward Target</div><div class="mono">TCP ${esc(port)} → ${esc(forwardTarget)}</div>
+          <div class="kv-key">Public URL</div><div class="mono">${esc(status.config.public_url || 'Not configured')}</div>
+          <div class="kv-key">Auth Policy</div><div>${status.require_auth ? 'Registered tokens required' : 'Open handles'}${status.has_server_secret ? ' + server secret' : ''}</div>
+          <div class="kv-key">Proxy Headers</div><div>${status.trust_proxy ? 'Trusted (X-Forwarded-For)' : 'Direct TCP IP'}</div>
+          <div class="kv-key">WS Heartbeat</div><div>Ping every ${status.heartbeat_interval_secs}s · Timeout ${status.heartbeat_timeout_secs}s</div>
+        `;
+
+        populateConfigForm(status.config);
+
+        document.getElementById('conn-count').textContent = conns.length;
+        document.getElementById('conns-body').innerHTML = conns.length
+          ? conns.map(c => `
+              <tr>
+                <td><strong>${esc(c.display_name)}</strong> <span class="muted">@${esc(c.handle)}</span></td>
+                <td>${esc(c.presence)}</td>
+                <td class="mono">${esc(c.remote_ip)}</td>
+                <td>${c.frames_received}</td>
+                <td>${esc(fmtTime(c.connected_at))}</td>
+                <td>${esc(fmtTime(c.last_activity_at))}</td>
+                <td class="row">
+                  <button class="btn btn-sm" onclick="kickConn('${esc(c.connection_id)}')">Kick</button>
+                  <button class="btn btn-sm btn-danger" onclick="quickBanIp('${esc(c.remote_ip)}')">Ban IP</button>
+                </td>
+              </tr>
+            `).join('')
+          : '<tr><td colspan="7" class="muted">No active WebSocket connections.</td></tr>';
+
+        document.getElementById('users-count').textContent = users.length;
+        document.getElementById('users-body').innerHTML = users.length
+          ? users.map(u => `
+              <tr>
+                <td><strong>@${esc(u.user.handle)}</strong><div class="muted">${esc(u.user.display_name)}</div></td>
+                <td>${u.banned ? '<span class="badge bad">Banned</span>' : (u.registered ? '<span class="badge ok">Registered</span>' : '<span class="muted">Unclaimed</span>')}</td>
+                <td>${u.active_connections}</td>
+                <td class="row">
+                  ${u.active_connections > 0 ? `<button class="btn btn-sm" onclick="kickUser('${esc(u.user.handle)}')">Kick</button>` : ''}
+                  ${u.banned
+                    ? `<button class="btn btn-sm" onclick="unbanUser('${esc(u.user.handle)}')">Unban</button>`
+                    : `<button class="btn btn-sm btn-danger" onclick="banUser('${esc(u.user.handle)}')">Ban</button>`
+                  }
+                </td>
+              </tr>
+            `).join('')
+          : '<tr><td colspan="4" class="muted">No users in database.</td></tr>';
+
+        const banRows = [
+          ...bans.users.map(b => `
+            <tr>
+              <td><span class="badge bad">User</span></td>
+              <td class="mono">@${esc(b.handle)}</td>
+              <td>${esc(b.reason || '—')}</td>
+              <td><button class="btn btn-sm" onclick="unbanUser('${esc(b.handle)}')">Unban</button></td>
+            </tr>
+          `),
+          ...bans.ips.map(b => `
+            <tr>
+              <td><span class="badge warn">IP</span></td>
+              <td class="mono">${esc(b.ip)}</td>
+              <td>${esc(b.reason || '—')}</td>
+              <td><button class="btn btn-sm" onclick="unbanIp('${esc(b.ip)}')">Unban</button></td>
+            </tr>
+          `),
+        ];
+        document.getElementById('bans-body').innerHTML = banRows.length
+          ? banRows.join('')
+          : '<tr><td colspan="4" class="muted">No active user or IP bans.</td></tr>';
+      } catch (err) {
+        if (err.status === 401 || err.status === 503) {
+          sessionStorage.removeItem(TOKEN_KEY);
+          adminToken = '';
+          showLogin(err.message);
+        } else {
+          showBanner(`Failed to load dashboard: ${err.message}`, 'err');
+        }
+      }
+    }
+
+    async function kickConn(id) {
+      try {
+        await api(`./api/admin/connections/${encodeURIComponent(id)}/kick`, { method: 'POST', body: '{}' });
+        showBanner('Disconnected client connection.', 'info');
+        await refreshAll();
+      } catch (e) { showBanner(e.message, 'err'); }
+    }
+
+    async function kickUser(handle) {
+      try {
+        const res = await api(`./api/admin/users/${encodeURIComponent(handle)}/kick`, { method: 'POST', body: '{}' });
+        showBanner(`Disconnected ${res.disconnected} connection(s) for @${handle}.`, 'info');
+        await refreshAll();
+      } catch (e) { showBanner(e.message, 'err'); }
+    }
+
+    async function banUser(handle) {
+      const reason = prompt(`Ban reason for @${handle} (optional):`, '') ?? '';
+      try {
+        await api(`./api/admin/users/${encodeURIComponent(handle)}/ban`, {
+          method: 'POST',
+          body: JSON.stringify({ reason: reason.trim() || null })
+        });
+        showBanner(`Banned @${handle}.`, 'info');
+        await refreshAll();
+      } catch (e) { showBanner(e.message, 'err'); }
+    }
+
+    async function unbanUser(handle) {
+      try {
+        await api(`./api/admin/users/${encodeURIComponent(handle)}/ban`, { method: 'DELETE' });
+        showBanner(`Unbanned @${handle}.`, 'info');
+        await refreshAll();
+      } catch (e) { showBanner(e.message, 'err'); }
+    }
+
+    async function quickBanIp(ip) {
+      const reason = prompt(`Ban reason for IP ${ip} (optional):`, '') ?? '';
+      try {
+        await api('./api/admin/bans/ip', {
+          method: 'POST',
+          body: JSON.stringify({ ip, reason: reason.trim() || null })
+        });
+        showBanner(`Banned IP ${ip}.`, 'info');
+        await refreshAll();
+      } catch (e) { showBanner(e.message, 'err'); }
+    }
+
+    async function unbanIp(ip) {
+      try {
+        await api(`./api/admin/bans/ip/${encodeURIComponent(ip)}`, { method: 'DELETE' });
+        showBanner(`Unbanned IP ${ip}.`, 'info');
+        await refreshAll();
+      } catch (e) { showBanner(e.message, 'err'); }
+    }
+
+    function startAutoRefresh() {
+      stopAutoRefresh();
+      if (document.getElementById('auto-refresh').checked) {
+        refreshTimer = setInterval(refreshAll, 3000);
+      }
+    }
+
+    function stopAutoRefresh() {
+      if (refreshTimer) {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+      }
+    }
+
+    document.getElementById('login-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      adminToken = document.getElementById('token-input').value.trim();
+      if (!adminToken) return;
+      try {
+        await api('./api/admin/status');
+        sessionStorage.setItem(TOKEN_KEY, adminToken);
+        clearBanner();
+        showDashboard();
+        await refreshAll();
+      } catch (err) {
+        adminToken = '';
+        showLogin(err.message);
+      }
+    });
+
+    document.getElementById('logout-btn').addEventListener('click', () => {
+      sessionStorage.removeItem(TOKEN_KEY);
+      adminToken = '';
+      showLogin();
+    });
+
+    document.getElementById('refresh-btn').addEventListener('click', refreshAll);
+    document.getElementById('auto-refresh').addEventListener('change', () => {
+      if (document.getElementById('auto-refresh').checked) startAutoRefresh();
+      else stopAutoRefresh();
+    });
+
+    document.getElementById('cfg-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const payload = {
+        server_name: document.getElementById('cfg-name').value.trim(),
+        public_url: document.getElementById('cfg-public-url').value.trim() || null,
+        max_connections: Number(document.getElementById('cfg-max-conn').value),
+        max_connections_per_ip: Number(document.getElementById('cfg-max-ip').value),
+        max_connections_per_user: Number(document.getElementById('cfg-max-user').value),
+        registration_open: document.getElementById('cfg-reg-open').checked,
+        maintenance_mode: document.getElementById('cfg-maint-mode').checked,
+        maintenance_reason: document.getElementById('cfg-maint-reason').value.trim() || null,
+      };
+      try {
+        await api('./api/admin/config', { method: 'PATCH', body: JSON.stringify(payload) });
+        if (document.activeElement) document.activeElement.blur();
+        showBanner('Saved live server configuration.', 'info');
+        await refreshAll();
+      } catch (err) { showBanner(err.message, 'err'); }
+    });
+
+    document.getElementById('broadcast-btn').addEventListener('click', async () => {
+      const input = document.getElementById('broadcast-msg');
+      const msg = input.value.trim();
+      if (!msg) return;
+      try {
+        const res = await api('./api/admin/broadcast', {
+          method: 'POST',
+          body: JSON.stringify({ message: msg })
+        });
+        input.value = '';
+        showBanner(`Broadcast sent to ${res.delivered_connections} active connection(s).`, 'info');
+      } catch (err) { showBanner(err.message, 'err'); }
+    });
+
+    document.getElementById('checkpoint-btn').addEventListener('click', async () => {
+      try {
+        const res = await api('./api/admin/db/checkpoint', { method: 'POST', body: '{}' });
+        showBanner(`WAL checkpoint complete (busy=${res.busy}, frames=${res.checkpointed_frames}/${res.log_frames}).`, 'info');
+      } catch (err) { showBanner(err.message, 'err'); }
+    });
+
+    document.getElementById('ban-ip-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const ip = document.getElementById('ban-ip-input').value.trim();
+      const reason = document.getElementById('ban-ip-reason').value.trim() || null;
+      try {
+        await api('./api/admin/bans/ip', { method: 'POST', body: JSON.stringify({ ip, reason }) });
+        document.getElementById('ban-ip-input').value = '';
+        document.getElementById('ban-ip-reason').value = '';
+        showBanner(`Banned IP ${ip}.`, 'info');
+        await refreshAll();
+      } catch (err) { showBanner(err.message, 'err'); }
+    });
+
+    if (adminToken) {
+      showDashboard();
+      refreshAll();
+    } else {
+      showLogin();
+    }
+  </script>
+</body>
+</html>

@@ -170,15 +170,19 @@ async fn run_worker(
             Shutdown,
         }
 
-        let dial_fut = tokio_tungstenite::connect_async(req);
+        let dial_fut = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async(req),
+        );
         tokio::pin!(dial_fut);
 
         let dial_outcome = loop {
             tokio::select! {
                 res = &mut dial_fut => {
                     break match res {
-                        Ok((ws, _)) => DialOutcome::Connected(Box::new(ws)),
-                        Err(err) => DialOutcome::Failed(format!("Connection failed ({}): {err}", config.server_url)),
+                        Ok(Ok((ws, _))) => DialOutcome::Connected(Box::new(ws)),
+                        Ok(Err(err)) => DialOutcome::Failed(format!("Connection failed ({}): {err}", config.server_url)),
+                        Err(_) => DialOutcome::Failed(format!("Connection timed out ({})", config.server_url)),
                     };
                 }
                 ctrl = cmd_rx.recv() => {
@@ -273,6 +277,7 @@ async fn run_worker(
 
         let start = tokio::time::Instant::now() + Duration::from_secs(25);
         let mut ping_interval = tokio::time::interval_at(start, Duration::from_secs(25));
+        let mut last_inbound = tokio::time::Instant::now();
         let mut authenticated = false;
         let mut last_error: Option<String> = None;
         let mut reconnect_now = false;
@@ -280,6 +285,10 @@ async fn run_worker(
         loop {
             tokio::select! {
                 _ = ping_interval.tick() => {
+                    if last_inbound.elapsed() >= Duration::from_secs(70) {
+                        last_error = Some(format!("Connection timed out waiting for server ({})", config.server_url));
+                        break;
+                    }
                     if send_ws_frame(&mut ws_sink, &ClientFrame::Ping).await.is_err() {
                         break;
                     }
@@ -312,6 +321,7 @@ async fn run_worker(
                 incoming = ws_read.next() => {
                     match incoming {
                         Some(Ok(WsMessage::Text(text))) => {
+                            last_inbound = tokio::time::Instant::now();
                             match serde_json::from_str::<ServerFrame>(text.as_str()) {
                                 Ok(frame) => {
                                     if matches!(frame, ServerFrame::SyncSnapshot { .. }) {
@@ -332,9 +342,13 @@ async fn run_worker(
                             }
                         }
                         Some(Ok(WsMessage::Ping(payload))) => {
+                            last_inbound = tokio::time::Instant::now();
                             if ws_sink.send(WsMessage::Pong(payload)).await.is_err() {
                                 break;
                             }
+                        }
+                        Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Binary(_))) => {
+                            last_inbound = tokio::time::Instant::now();
                         }
                         Some(Ok(WsMessage::Close(_))) | None => break,
                         Some(Ok(_)) => {}
@@ -400,14 +414,61 @@ async fn wait_or_control(
     }
 }
 
+/// Normalizes user-entered server addresses (e.g. `203.0.113.5:8080`, `http://host:8080`,
+/// `https://chat.example.com`, or `ws://host:8080/ws`) into a WebSocket URL.
+pub fn normalize_ws_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Server URL cannot be empty".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let with_scheme = if let Some(rest) = trimmed.strip_prefix("http://").or_else(|| {
+        lower
+            .starts_with("http://")
+            .then(|| &trimmed["http://".len()..])
+    }) {
+        format!("ws://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("https://").or_else(|| {
+        lower
+            .starts_with("https://")
+            .then(|| &trimmed["https://".len()..])
+    }) {
+        format!("wss://{rest}")
+    } else if lower.starts_with("ws://") || lower.starts_with("wss://") {
+        trimmed.to_string()
+    } else if trimmed.contains("://") {
+        return Err(format!("Unsupported URL scheme in '{trimmed}' (expected ws:// or wss://)"));
+    } else {
+        format!("ws://{trimmed}")
+    };
+
+    let uri: http::Uri = with_scheme
+        .parse()
+        .map_err(|e| format!("Invalid server URL '{trimmed}': {e}"))?;
+    let scheme = uri
+        .scheme_str()
+        .map(str::to_ascii_lowercase)
+        .filter(|s| s == "ws" || s == "wss")
+        .ok_or_else(|| format!("Invalid WebSocket scheme in '{trimmed}'"))?;
+    let authority = uri
+        .authority()
+        .ok_or_else(|| format!("Invalid server URL '{trimmed}': missing host"))?;
+    let path_and_query = match uri.path_and_query() {
+        Some(pq) if !pq.path().is_empty() && pq.path() != "/" => pq.as_str().to_string(),
+        Some(pq) if pq.query().is_some() => format!("/ws?{}", pq.query().unwrap_or("")),
+        _ => "/ws".to_string(),
+    };
+
+    Ok(format!("{scheme}://{authority}{path_and_query}"))
+}
+
 fn build_ws_request(
     config: &ServerConfig,
 ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, String> {
-    let url = config.server_url.trim();
-    if url.is_empty() {
-        return Err("Server URL cannot be empty".to_string());
-    }
+    let url = normalize_ws_url(&config.server_url)?;
     let mut req = url
+        .as_str()
         .into_client_request()
         .map_err(|e| format!("Invalid server URL '{url}': {e}"))?;
     let token = config.auth_token.trim();
@@ -760,5 +821,36 @@ fn from_wire_conversation(c: WireConversation) -> DirectConversation {
         peer_typing: c.peer_typing,
         pinned: c.pinned,
         note: c.note,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_ws_url;
+
+    #[test]
+    fn normalize_ws_url_handles_port_forwarded_and_http_inputs() {
+        assert_eq!(
+            normalize_ws_url("203.0.113.10:8080").unwrap(),
+            "ws://203.0.113.10:8080/ws"
+        );
+        assert_eq!(
+            normalize_ws_url("http://192.168.1.25:8080").unwrap(),
+            "ws://192.168.1.25:8080/ws"
+        );
+        assert_eq!(
+            normalize_ws_url("https://chat.example.com/").unwrap(),
+            "wss://chat.example.com/ws"
+        );
+        assert_eq!(
+            normalize_ws_url("wss://chat.example.com/custom/ws").unwrap(),
+            "wss://chat.example.com/custom/ws"
+        );
+        assert_eq!(
+            normalize_ws_url("  [::1]:8080  ").unwrap(),
+            "ws://[::1]:8080/ws"
+        );
+        assert!(normalize_ws_url("   ").is_err());
+        assert!(normalize_ws_url("ftp://example.com").is_err());
     }
 }

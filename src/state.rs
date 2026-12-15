@@ -25,6 +25,76 @@ pub struct ReplyingTo {
     pub preview: String,
 }
 
+/// Discord-style sections inside the message search results drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchSection {
+    #[default]
+    Messages,
+    Images,
+    Links,
+    Files,
+}
+
+impl SearchSection {
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchSection::Messages => "Messages",
+            SearchSection::Images => "Images",
+            SearchSection::Links => "Links",
+            SearchSection::Files => "Files",
+        }
+    }
+
+    pub fn all() -> [SearchSection; 4] {
+        [
+            SearchSection::Messages,
+            SearchSection::Images,
+            SearchSection::Links,
+            SearchSection::Files,
+        ]
+    }
+}
+
+/// Whether search scans only the active 1:1 DM or all direct messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchScope {
+    #[default]
+    CurrentDm,
+    AllDms,
+}
+
+/// Per-section hit counts for the active search query & scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchCounts {
+    pub messages: usize,
+    pub images: usize,
+    pub links: usize,
+    pub files: usize,
+}
+
+impl SearchCounts {
+    pub fn for_section(self, section: SearchSection) -> usize {
+        match section {
+            SearchSection::Messages => self.messages,
+            SearchSection::Images => self.images,
+            SearchSection::Links => self.links,
+            SearchSection::Files => self.files,
+        }
+    }
+}
+
+/// A single matched message returned by the search engine.
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub conversation_id: ConversationId,
+    pub peer_name: String,
+    pub peer_handle: String,
+    pub author_name: String,
+    pub author_initials: String,
+    pub author_color: Rgb,
+    pub message: Message,
+}
+
 /// Modal dialog currently displayed on top of the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
@@ -47,9 +117,16 @@ pub struct AppState {
     /// Sidebar DM filter query.
     pub dm_search: String,
 
-    /// In-chat message search state.
-    pub show_chat_search: bool,
+    /// Discord-style right-side message search bar & sectioned results panel.
+    pub search_panel_open: bool,
     pub chat_search: String,
+    pub search_section: SearchSection,
+    pub search_scope: SearchScope,
+    pub focus_search_requested: bool,
+
+    /// Highlighted / scroll-target message when jumping from search results.
+    pub highlighted_message: Option<MessageId>,
+    pub scroll_to_message: Option<MessageId>,
 
     /// Whether the right-hand Discord User Profile panel is visible.
     pub show_profile_panel: bool,
@@ -76,41 +153,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
         let backend = create_backend(&config);
-        let fallback_user = User {
-            id: UserId::new("local"),
-            display_name: config.display_name.clone(),
-            handle: config.handle.clone(),
-            presence: Presence::Online,
-            status_text: None,
-            about_me: String::new(),
-            member_since: "Dec 2026".to_string(),
-            avatar_color: Rgb(88, 101, 242),
-            banner_color: Rgb(64, 78, 237),
-        };
-
-        let mut state = Self {
-            settings_draft: config.clone(),
-            config,
-            connection: ConnectionState::MockLocal,
-            current_user: fallback_user,
-            conversations: Vec::new(),
-            active_conversation_id: None,
-            drafts: HashMap::new(),
-            dm_search: String::new(),
-            show_chat_search: false,
-            chat_search: String::new(),
-            show_profile_panel: true,
-            replying_to: None,
-            editing: None,
-            banner_message: None,
-            scroll_to_bottom: true,
-            modal: ActiveModal::None,
-            new_dm_handle: String::new(),
-            new_dm_display_name: String::new(),
-            backend,
-        };
-        state.poll_backend();
-        state
+        Self::with_backend(config, backend)
     }
 
     /// Construct with an explicit custom backend (useful for tests or custom transports).
@@ -136,8 +179,13 @@ impl AppState {
             active_conversation_id: None,
             drafts: HashMap::new(),
             dm_search: String::new(),
-            show_chat_search: false,
+            search_panel_open: false,
             chat_search: String::new(),
+            search_section: SearchSection::Messages,
+            search_scope: SearchScope::CurrentDm,
+            focus_search_requested: false,
+            highlighted_message: None,
+            scroll_to_message: None,
             show_profile_panel: true,
             replying_to: None,
             editing: None,
@@ -314,7 +362,8 @@ impl AppState {
         self.active_conversation_id = Some(id.clone());
         self.replying_to = None;
         self.editing = None;
-        self.chat_search.clear();
+        self.highlighted_message = None;
+        self.scroll_to_message = None;
         self.scroll_to_bottom = true;
 
         if let Some(conv) = self.conversation_mut(&id) {
@@ -334,6 +383,130 @@ impl AppState {
             self.replying_to = None;
             self.editing = None;
         }
+    }
+
+    pub fn open_search(&mut self, section: Option<SearchSection>) {
+        self.search_panel_open = true;
+        if let Some(sec) = section {
+            self.search_section = sec;
+        }
+        self.focus_search_requested = true;
+    }
+
+    pub fn close_search(&mut self) {
+        self.search_panel_open = false;
+        self.chat_search.clear();
+        self.highlighted_message = None;
+        self.scroll_to_message = None;
+    }
+
+    /// Jump directly to a matched message from the search drawer and highlight it in chat.
+    pub fn jump_to_message(&mut self, conversation_id: ConversationId, message_id: MessageId) {
+        if self.active_conversation_id.as_ref() != Some(&conversation_id) {
+            self.select_conversation(conversation_id);
+        }
+        self.highlighted_message = Some(message_id.clone());
+        self.scroll_to_message = Some(message_id);
+        self.scroll_to_bottom = false;
+    }
+
+    /// Returns whether a message matches the current text query (content, attachment filename, or author).
+    fn message_matches_query(&self, conv: &DirectConversation, msg: &Message, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        if msg.content.to_lowercase().contains(query) {
+            return true;
+        }
+        if msg
+            .attachments
+            .iter()
+            .any(|a| a.filename.to_lowercase().contains(query))
+        {
+            return true;
+        }
+        let author = if msg.sender_id == self.current_user.id {
+            &self.current_user
+        } else {
+            &conv.peer
+        };
+        author.display_name.to_lowercase().contains(query)
+            || author.handle.to_lowercase().contains(query)
+    }
+
+    fn scoped_conversations(&self) -> Vec<&DirectConversation> {
+        match self.search_scope {
+            SearchScope::CurrentDm => self.active_conversation().into_iter().collect(),
+            SearchScope::AllDms => self.conversations.iter().collect(),
+        }
+    }
+
+    /// Compute Discord-style hit counts across Messages, Images, Links, and Files.
+    pub fn search_counts(&self) -> SearchCounts {
+        let query = self.chat_search.trim().to_lowercase();
+        let mut counts = SearchCounts::default();
+
+        for conv in self.scoped_conversations() {
+            for msg in &conv.messages {
+                if !self.message_matches_query(conv, msg, &query) {
+                    continue;
+                }
+                counts.messages += 1;
+                if msg.has_images() {
+                    counts.images += 1;
+                }
+                if msg.has_links() {
+                    counts.links += 1;
+                }
+                if msg.has_files() {
+                    counts.files += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    /// Return matching messages for the active [`SearchSection`] and [`SearchScope`], newest first.
+    pub fn search_results(&self) -> Vec<SearchHit> {
+        let query = self.chat_search.trim().to_lowercase();
+        let mut hits = Vec::new();
+
+        for conv in self.scoped_conversations() {
+            for msg in &conv.messages {
+                if !self.message_matches_query(conv, msg, &query) {
+                    continue;
+                }
+                let in_section = match self.search_section {
+                    SearchSection::Messages => true,
+                    SearchSection::Images => msg.has_images(),
+                    SearchSection::Links => msg.has_links(),
+                    SearchSection::Files => msg.has_files(),
+                };
+                if !in_section {
+                    continue;
+                }
+
+                let author = if msg.sender_id == self.current_user.id {
+                    &self.current_user
+                } else {
+                    &conv.peer
+                };
+
+                hits.push(SearchHit {
+                    conversation_id: conv.id.clone(),
+                    peer_name: conv.peer.display_name.clone(),
+                    peer_handle: conv.peer.handle.clone(),
+                    author_name: author.display_name.clone(),
+                    author_initials: author.initials(),
+                    author_color: author.avatar_color,
+                    message: msg.clone(),
+                });
+            }
+        }
+
+        // Most recent messages first, just like Discord's "New" sort order.
+        hits.sort_by(|a, b| b.message.created_at.cmp(&a.message.created_at));
+        hits
     }
 
     pub fn current_draft(&mut self) -> String {
@@ -399,6 +572,7 @@ impl AppState {
             created_at: Utc::now(),
             edited_at: None,
             reply_to: reply_to.clone(),
+            attachments: Vec::new(),
             delivery: MessageDelivery::Sending,
         };
 

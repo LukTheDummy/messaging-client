@@ -5,8 +5,8 @@ use chrono::{Duration as ChronoDuration, Utc};
 
 use crate::backend::{BackendCommand, BackendEvent, MessagingBackend};
 use crate::models::{
-    ConnectionState, ConversationId, DirectConversation, Message, MessageDelivery, MessageId,
-    Presence, Rgb, ServerConfig, User, UserId,
+    Attachment, AttachmentKind, ConnectionState, ConversationId, DirectConversation, Message,
+    MessageDelivery, MessageId, Presence, Rgb, ServerConfig, User, UserId,
 };
 
 struct ScheduledReply {
@@ -121,6 +121,7 @@ impl MockBackend {
                         created_at: now - ChronoDuration::hours(26),
                         edited_at: None,
                         reply_to: None,
+                        attachments: Vec::new(),
                         delivery: MessageDelivery::Sent,
                     },
                     Message {
@@ -132,28 +133,57 @@ impl MockBackend {
                         created_at: now - ChronoDuration::minutes(48),
                         edited_at: None,
                         reply_to: Some(m1_id),
+                        attachments: vec![Attachment {
+                            id: "att_ui_mockup".to_string(),
+                            filename: "ui_layout_preview.png".to_string(),
+                            kind: AttachmentKind::Image {
+                                width: 1280,
+                                height: 800,
+                                accent_color: Rgb(88, 101, 242),
+                            },
+                            url: None,
+                        }],
                         delivery: MessageDelivery::Sent,
                     },
                     Message {
                         id: MessageId::new("msg_103"),
                         conversation_id: conv_maya.clone(),
                         sender_id: maya.id.clone(),
-                        content: "Nice! That dark palette feels super clean already."
+                        content: "Nice! That dark palette feels super clean already. Here is the protocol reference: https://docs.rs/eframe/latest/eframe/"
                             .to_string(),
                         created_at: now - ChronoDuration::minutes(46),
                         edited_at: None,
                         reply_to: None,
+                        attachments: Vec::new(),
                         delivery: MessageDelivery::Sent,
                     },
                     Message {
                         id: MessageId::new("msg_104"),
                         conversation_id: conv_maya.clone(),
                         sender_id: maya.id.clone(),
-                        content: "Send me a test message here — I'll reply in Demo Mode so you can test grouping, replies, editing, and unread badges."
+                        content: "Also attached the packet schema and a color palette screenshot — try the Search bar (top right) to filter by Messages, Images, Links, or Files!"
                             .to_string(),
                         created_at: now - ChronoDuration::minutes(45),
                         edited_at: None,
                         reply_to: None,
+                        attachments: vec![
+                            Attachment {
+                                id: "att_palette".to_string(),
+                                filename: "discord_dark_palette.png".to_string(),
+                                kind: AttachmentKind::Image {
+                                    width: 960,
+                                    height: 540,
+                                    accent_color: Rgb(35, 165, 90),
+                                },
+                                url: None,
+                            },
+                            Attachment {
+                                id: "att_schema".to_string(),
+                                filename: "ws_protocol_spec.json".to_string(),
+                                kind: AttachmentKind::File { size_bytes: 18_432 },
+                                url: None,
+                            },
+                        ],
                         delivery: MessageDelivery::Sent,
                     },
                 ],
@@ -170,11 +200,19 @@ impl MockBackend {
                         id: MessageId::new("msg_201"),
                         conversation_id: conv_devon.clone(),
                         sender_id: devon.id.clone(),
-                        content: "Let me know when your server endpoint is ready — we can plug it straight into src/backend/remote.rs."
+                        content: "Let me know when your server endpoint is ready — we can plug it straight into src/backend/remote.rs. Benchmark notes: https://github.com/LukTheDummy/messaging-client"
                             .to_string(),
                         created_at: now - ChronoDuration::minutes(14),
                         edited_at: None,
                         reply_to: None,
+                        attachments: vec![Attachment {
+                            id: "att_bench".to_string(),
+                            filename: "latency_trace.log".to_string(),
+                            kind: AttachmentKind::File {
+                                size_bytes: 245_760,
+                            },
+                            url: None,
+                        }],
                         delivery: MessageDelivery::Sent,
                     },
                 ],
@@ -191,11 +229,21 @@ impl MockBackend {
                         id: MessageId::new("msg_301"),
                         conversation_id: conv_sora.clone(),
                         sender_id: sora.id.clone(),
-                        content: "Love the #1E1F22 rail + #2B2D31 sidebar + #313338 chat contrast. Matches Discord closely!"
+                        content: "Love the #1E1F22 rail + #2B2D31 sidebar + #313338 chat contrast. Here's a spacing reference!"
                             .to_string(),
                         created_at: now - ChronoDuration::hours(4),
                         edited_at: None,
                         reply_to: None,
+                        attachments: vec![Attachment {
+                            id: "att_spacing".to_string(),
+                            filename: "sidebar_spacing_guide.png".to_string(),
+                            kind: AttachmentKind::Image {
+                                width: 1024,
+                                height: 640,
+                                accent_color: Rgb(235, 69, 158),
+                            },
+                            url: None,
+                        }],
                         delivery: MessageDelivery::Sent,
                     },
                 ],
@@ -216,6 +264,7 @@ impl MockBackend {
                         created_at: now - ChronoDuration::days(2),
                         edited_at: None,
                         reply_to: None,
+                        attachments: Vec::new(),
                         delivery: MessageDelivery::Sent,
                     },
                     Message {
@@ -226,6 +275,7 @@ impl MockBackend {
                         created_at: now - ChronoDuration::days(2) + ChronoDuration::minutes(3),
                         edited_at: None,
                         reply_to: None,
+                        attachments: Vec::new(),
                         delivery: MessageDelivery::Sent,
                     },
                 ],
@@ -316,6 +366,7 @@ impl MessagingBackend for MockBackend {
                     created_at: Utc::now(),
                     edited_at: None,
                     reply_to,
+                    attachments: Vec::new(),
                     delivery: MessageDelivery::Sent,
                 };
                 self.pending_events.push_back(BackendEvent::MessageSent {
@@ -459,6 +510,7 @@ impl MessagingBackend for MockBackend {
                         created_at: Utc::now(),
                         edited_at: None,
                         reply_to: None,
+                        attachments: Vec::new(),
                         delivery: MessageDelivery::Sent,
                     },
                 });

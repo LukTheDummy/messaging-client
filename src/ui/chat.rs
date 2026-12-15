@@ -4,7 +4,9 @@ use egui::{
     Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 
-use crate::models::{ConnectionState, ConversationId, Message, MessageDelivery, MessageId};
+use crate::models::{
+    AttachmentKind, ConnectionState, ConversationId, Message, MessageDelivery, MessageId,
+};
 use crate::state::{truncate_preview, ActiveModal, AppState};
 use crate::ui::{theme, widgets};
 
@@ -128,10 +130,102 @@ fn render_chat_header(ui: &mut Ui, state: &mut AppState) {
                     );
                 }
 
-                // Right-aligned header tools: Profile toggle, Search, Connection badge.
+                // Right-aligned header tools: Search bar, Profile toggle, Connection badge.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // Always-visible Discord-style Search Bar (#1E1F22) with bounded width.
+                    let bar_width = if state.search_panel_open || !state.chat_search.is_empty() {
+                        184.0
+                    } else {
+                        148.0
+                    };
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(bar_width, 26.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            Frame::new()
+                                .fill(theme::BG_RAIL)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if state.search_panel_open {
+                                        theme::BLURPLE
+                                    } else {
+                                        theme::DIVIDER_DARK
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let resp = ui.add(
+                                            TextEdit::singleline(&mut state.chat_search)
+                                                .hint_text(
+                                                    RichText::new("Search")
+                                                        .color(theme::TEXT_MUTED)
+                                                        .size(12.5),
+                                                )
+                                                .frame(false)
+                                                .desired_width(bar_width - 36.0),
+                                        );
+
+                                        if state.focus_search_requested {
+                                            resp.request_focus();
+                                            state.focus_search_requested = false;
+                                        }
+
+                                        if resp.gained_focus() || resp.changed() {
+                                            state.search_panel_open = true;
+                                        }
+
+                                        if !state.chat_search.is_empty() {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("×")
+                                                            .color(theme::TEXT_MUTED)
+                                                            .size(14.0),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text("Clear search")
+                                                .clicked()
+                                            {
+                                                state.chat_search.clear();
+                                            }
+                                        } else {
+                                            let (icon_rect, icon_resp) = ui.allocate_exact_size(
+                                                Vec2::splat(16.0),
+                                                Sense::click(),
+                                            );
+                                            widgets::paint_search_icon(
+                                                ui.painter(),
+                                                icon_rect.center(),
+                                                if state.search_panel_open || icon_resp.hovered() {
+                                                    theme::TEXT_PRIMARY
+                                                } else {
+                                                    theme::TEXT_MUTED
+                                                },
+                                            );
+                                            if icon_resp
+                                                .on_hover_text(
+                                                    "Search messages, images, links & files (Ctrl+F)",
+                                                )
+                                                .clicked()
+                                            {
+                                                if state.search_panel_open {
+                                                    state.close_search();
+                                                } else {
+                                                    state.open_search(None);
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                        },
+                    );
+
                     // Toggle right-hand User Profile panel.
-                    let profile_active = state.show_profile_panel;
+                    let profile_active = state.show_profile_panel && !state.search_panel_open;
                     let profile_btn = ui
                         .add(
                             egui::Button::new(
@@ -152,92 +246,61 @@ fn render_chat_header(ui: &mut Ui, state: &mut AppState) {
                         )
                         .on_hover_text("Toggle User Profile Panel");
                     if profile_btn.clicked() {
-                        state.show_profile_panel = !state.show_profile_panel;
+                        if state.search_panel_open {
+                            state.search_panel_open = false;
+                            state.show_profile_panel = true;
+                        } else {
+                            state.show_profile_panel = !state.show_profile_panel;
+                        }
                     }
 
-                    // Search messages box (Discord-style compact dark input in top-right).
-                    if state.show_chat_search {
-                        Frame::new()
-                            .fill(theme::BG_RAIL)
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        TextEdit::singleline(&mut state.chat_search)
-                                            .hint_text(
-                                                RichText::new("Search messages")
-                                                    .color(theme::TEXT_MUTED)
-                                                    .size(12.0),
-                                            )
-                                            .frame(false)
-                                            .desired_width(135.0),
-                                    );
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("×")
-                                                    .color(theme::TEXT_MUTED)
-                                                    .size(13.0),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        state.chat_search.clear();
-                                        state.show_chat_search = false;
-                                    }
-                                });
-                            });
-                    } else if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Search")
-                                    .color(theme::TEXT_MUTED)
-                                    .size(12.5),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .corner_radius(CornerRadius::same(4)),
-                        )
-                        .on_hover_text("Search in this DM")
-                        .clicked()
-                    {
-                        state.show_chat_search = true;
-                    }
-
-                    // Clickable connection status pill.
-                    let (pill_dot, pill_text) = match &state.connection {
-                        ConnectionState::MockLocal => (theme::BLURPLE, "Demo Mode"),
-                        ConnectionState::Connected { .. } => (theme::STATUS_ONLINE, "Connected"),
-                        ConnectionState::Connecting => (theme::STATUS_IDLE, "Connecting"),
+                    // Clickable connection status pill (compact fixed-width container).
+                    let (pill_dot, pill_text, pill_w) = match &state.connection {
+                        ConnectionState::MockLocal => (theme::BLURPLE, "Demo Mode", 96.0),
+                        ConnectionState::Connected { .. } => {
+                            (theme::STATUS_ONLINE, "Connected", 92.0)
+                        }
+                        ConnectionState::Connecting => (theme::STATUS_IDLE, "Connecting", 96.0),
                         ConnectionState::Disconnected { .. } => {
-                            (theme::STATUS_DND, "Waiting for Server")
+                            (theme::STATUS_DND, "Server Offline", 112.0)
                         }
                     };
 
-                    let pill_resp = Frame::new()
-                        .fill(theme::BG_SIDEBAR)
-                        .stroke(Stroke::new(1.0_f32, theme::DIVIDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(9, 3))
-                        .show(ui, |ui| {
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let (dot_r, _) =
-                                    ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                                ui.painter().circle_filled(dot_r.center(), 3.8, pill_dot);
-                                ui.label(
-                                    RichText::new(pill_text)
-                                        .color(theme::TEXT_NORMAL)
-                                        .size(11.5),
-                                );
-                            });
-                        })
-                        .response
-                        .interact(Sense::click())
-                        .on_hover_text("Configure server connection");
+                    let mut pill_clicked = false;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(pill_w, 24.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let pill_resp = Frame::new()
+                                .fill(theme::BG_SIDEBAR)
+                                .stroke(Stroke::new(1.0_f32, theme::DIVIDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(9, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (dot_r, _) = ui.allocate_exact_size(
+                                            Vec2::splat(8.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dot_r.center(), 3.8, pill_dot);
+                                        ui.label(
+                                            RichText::new(pill_text)
+                                                .color(theme::TEXT_NORMAL)
+                                                .size(11.5),
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click())
+                                .on_hover_text("Configure server connection");
+                            if pill_resp.clicked() {
+                                pill_clicked = true;
+                            }
+                        },
+                    );
 
-                    if pill_resp.clicked() {
+                    if pill_clicked {
                         state.open_settings_modal();
                     }
                 });
@@ -279,7 +342,8 @@ fn render_empty_state(ui: &mut Ui, state: &mut AppState) {
 fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageAction> {
     let conv = state.active_conversation()?.clone();
     let current_user = state.current_user.clone();
-    let search_query = state.chat_search.trim().to_lowercase();
+    let highlighted_id = state.highlighted_message.clone();
+    let scroll_target_id = state.scroll_to_message.take();
     let scroll_to_bottom = state.scroll_to_bottom;
     state.scroll_to_bottom = false;
 
@@ -330,29 +394,10 @@ fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageActio
 
         ui.add_space(12.0);
 
-        let filtered: Vec<&Message> = conv
-            .messages
-            .iter()
-            .filter(|m| {
-                search_query.is_empty() || m.content.to_lowercase().contains(&search_query)
-            })
-            .collect();
-
-        if !search_query.is_empty() && filtered.is_empty() {
-            ui.add_space(16.0);
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new(format!("No messages matching \"{}\"", state.chat_search))
-                        .color(theme::TEXT_MUTED)
-                        .size(13.5),
-                );
-            });
-        }
-
         let mut prev_date: Option<chrono::NaiveDate> = None;
         let mut prev_msg: Option<&Message> = None;
 
-        for msg in filtered {
+        for msg in &conv.messages {
             let local_dt: DateTime<Local> = msg.created_at.with_timezone(&Local);
             let date = local_dt.date_naive();
 
@@ -371,6 +416,7 @@ fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageActio
 
             let is_mine = msg.sender_id == current_user.id;
             let author = if is_mine { &current_user } else { &conv.peer };
+            let is_highlighted = highlighted_id.as_ref() == Some(&msg.id);
 
             // Top spacing between distinct author blocks (compact inside grouped blocks).
             if !is_grouped {
@@ -378,13 +424,11 @@ fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageActio
             }
 
             let row_id = ui.id().with(("msg_row", &msg.id.0));
-            let row_was_hovered = ui.memory(|m| {
-                m.data
-                    .get_temp::<bool>(row_id)
-                    .unwrap_or(false)
-            });
+            let row_was_hovered = ui.memory(|m| m.data.get_temp::<bool>(row_id).unwrap_or(false));
 
-            let row_bg = if row_was_hovered {
+            let row_bg = if is_highlighted {
+                Color32::from_rgb(0x39, 0x3D, 0x52)
+            } else if row_was_hovered {
                 theme::BG_MESSAGE_HOVER
             } else {
                 theme::BG_CHAT
@@ -396,7 +440,7 @@ fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageActio
                     left: 16,
                     right: 16,
                     top: if is_grouped { 2 } else { 4 },
-                    bottom: 2,
+                    bottom: 4,
                 })
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -424,11 +468,17 @@ fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageActio
                             let mid_y = spine_rect.center().y;
                             let stroke = Stroke::new(1.5_f32, theme::DIVIDER_SUBTLE);
                             p.line_segment(
-                                [Pos2::new(start_x, spine_rect.bottom() + 2.0), Pos2::new(start_x, mid_y)],
+                                [
+                                    Pos2::new(start_x, spine_rect.bottom() + 2.0),
+                                    Pos2::new(start_x, mid_y),
+                                ],
                                 stroke,
                             );
                             p.line_segment(
-                                [Pos2::new(start_x, mid_y), Pos2::new(spine_rect.right() - 2.0, mid_y)],
+                                [
+                                    Pos2::new(start_x, mid_y),
+                                    Pos2::new(spine_rect.right() - 2.0, mid_y),
+                                ],
                                 stroke,
                             );
 
@@ -474,7 +524,7 @@ fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageActio
                         }
 
                         ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.spacing_mut().item_spacing.y = 3.0;
 
                             if !is_grouped {
                                 ui.horizontal(|ui| {
@@ -550,13 +600,59 @@ fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageActio
                                     });
                                 }
                             });
+
+                            // 3. Inline image and file attachments.
+                            if !msg.attachments.is_empty() {
+                                ui.add_space(4.0);
+                                let avail_w = ui.available_width().max(180.0);
+                                for att in &msg.attachments {
+                                    match att.kind {
+                                        AttachmentKind::Image {
+                                            width,
+                                            height,
+                                            accent_color,
+                                        } => {
+                                            let card_w = avail_w.min(280.0);
+                                            widgets::draw_image_card(
+                                                ui,
+                                                &att.filename,
+                                                width,
+                                                height,
+                                                accent_color.to_color32(),
+                                                Vec2::new(card_w, 136.0),
+                                            );
+                                        }
+                                        AttachmentKind::File { .. } => {
+                                            widgets::draw_file_card(
+                                                ui,
+                                                &att.filename,
+                                                &att.size_label(),
+                                                avail_w.min(310.0),
+                                            );
+                                        }
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                            }
                         });
                     });
                 })
                 .response;
 
-            let now_hovered = row_resp.hovered()
-                || ui.rect_contains_pointer(row_resp.rect);
+            if is_highlighted {
+                let bar = egui::Rect::from_min_max(
+                    row_resp.rect.min,
+                    Pos2::new(row_resp.rect.left() + 3.0, row_resp.rect.bottom()),
+                );
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::ZERO, theme::BLURPLE);
+            }
+
+            if scroll_target_id.as_ref() == Some(&msg.id) {
+                row_resp.scroll_to_me(Some(Align::Center));
+            }
+
+            let now_hovered = row_resp.hovered() || ui.rect_contains_pointer(row_resp.rect);
             ui.memory_mut(|m| m.data.insert_temp(row_id, now_hovered));
 
             prev_msg = Some(msg);

@@ -117,3 +117,52 @@ fn switching_to_remote_mode_reports_waiting_for_server() {
     state.set_presence(Presence::DoNotDisturb);
     assert_eq!(state.current_user.presence, Presence::DoNotDisturb);
 }
+
+#[test]
+fn sectioned_search_filters_messages_images_links_and_files() {
+    use messaging_client::state::{SearchScope, SearchSection};
+
+    let mut state = AppState::new(ServerConfig::default());
+    state.open_search(None);
+    assert!(state.search_panel_open);
+
+    // Current DM (Maya) has 4 messages, 2 with images, 1 with a link, 1 with a file.
+    let counts = state.search_counts();
+    assert_eq!(counts.messages, 4);
+    assert_eq!(counts.images, 2);
+    assert_eq!(counts.links, 1);
+    assert_eq!(counts.files, 1);
+
+    // Switching to Images section returns only messages with image attachments.
+    state.search_section = SearchSection::Images;
+    let img_hits = state.search_results();
+    assert_eq!(img_hits.len(), 2);
+    assert!(img_hits.iter().all(|h| h.message.has_images()));
+
+    // Querying by attachment filename finds the exact file message.
+    state.search_section = SearchSection::Files;
+    state.chat_search = "ws_protocol_spec".to_string();
+    let file_hits = state.search_results();
+    assert_eq!(file_hits.len(), 1);
+    assert!(file_hits[0].message.has_files());
+
+    // Switching scope to AllDms with empty query aggregates across all conversations.
+    state.chat_search.clear();
+    state.search_scope = SearchScope::AllDms;
+    let all_counts = state.search_counts();
+    assert!(all_counts.images >= 3);
+    assert!(all_counts.links >= 2);
+    assert!(all_counts.files >= 2);
+
+    // Jumping to a hit in another DM switches active conversation and sets highlight.
+    state.search_section = SearchSection::Links;
+    let link_hits = state.search_results();
+    let other_hit = link_hits
+        .iter()
+        .find(|h| Some(&h.conversation_id) != state.active_conversation_id.as_ref())
+        .expect("a link hit in another DM");
+    state.jump_to_message(other_hit.conversation_id.clone(), other_hit.message.id.clone());
+    assert_eq!(state.active_conversation_id.as_ref(), Some(&other_hit.conversation_id));
+    assert_eq!(state.highlighted_message.as_ref(), Some(&other_hit.message.id));
+}
+

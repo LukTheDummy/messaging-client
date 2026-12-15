@@ -70,6 +70,30 @@ pub struct WireUser {
     pub banner_color: WireRgb,
 }
 
+/// Type of media or file attached to a wire message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireAttachmentKind {
+    Image {
+        width: u32,
+        height: u32,
+        accent_color: WireRgb,
+    },
+    File {
+        size_bytes: u64,
+    },
+}
+
+/// Media or file attachment embedded in a wire message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireAttachment {
+    pub id: String,
+    pub filename: String,
+    pub kind: WireAttachmentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
 /// Single chat message inside a 1:1 conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireMessage {
@@ -80,6 +104,8 @@ pub struct WireMessage {
     pub created_at: DateTime<Utc>,
     pub edited_at: Option<DateTime<Utc>>,
     pub reply_to: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<WireAttachment>,
     pub delivery: WireMessageDelivery,
 }
 
@@ -114,6 +140,8 @@ pub enum ClientFrame {
         content: String,
         #[serde(default)]
         reply_to: Option<String>,
+        #[serde(default)]
+        attachments: Vec<WireAttachment>,
     },
     EditMessage {
         conversation_id: String,
@@ -312,6 +340,24 @@ mod tests {
             created_at: Utc.with_ymd_and_hms(2026, 12, 15, 7, 0, 0).unwrap(),
             edited_at: None,
             reply_to: None,
+            attachments: vec![
+                WireAttachment {
+                    id: "att_img".to_string(),
+                    filename: "mockup.png".to_string(),
+                    kind: WireAttachmentKind::Image {
+                        width: 1280,
+                        height: 800,
+                        accent_color: WireRgb(88, 101, 242),
+                    },
+                    url: None,
+                },
+                WireAttachment {
+                    id: "att_file".to_string(),
+                    filename: "spec.json".to_string(),
+                    kind: WireAttachmentKind::File { size_bytes: 2048 },
+                    url: Some("https://example.com/spec.json".to_string()),
+                },
+            ],
             delivery: WireMessageDelivery::Sent,
         }
     }
@@ -359,6 +405,16 @@ mod tests {
                 local_id: "loc_1".to_string(),
                 content: "hi".to_string(),
                 reply_to: Some("m_0".to_string()),
+                attachments: vec![WireAttachment {
+                    id: "att_1".to_string(),
+                    filename: "preview.png".to_string(),
+                    kind: WireAttachmentKind::Image {
+                        width: 800,
+                        height: 600,
+                        accent_color: WireRgb(59, 165, 93),
+                    },
+                    url: None,
+                }],
             },
             ClientFrame::EditMessage {
                 conversation_id: "conv_1".to_string(),

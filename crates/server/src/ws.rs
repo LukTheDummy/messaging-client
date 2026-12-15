@@ -298,13 +298,14 @@ async fn handle_client_frame(
             local_id,
             content,
             reply_to,
+            attachments,
         } => {
             let db = ctx.db.clone();
             let cid = conversation_id.clone();
             let uid = user_id.to_string();
             let lid = local_id.clone();
             let res = tokio::task::spawn_blocking(move || {
-                db.insert_message(&cid, &uid, &lid, &content, reply_to.as_deref())
+                db.insert_message(&cid, &uid, &lid, &content, reply_to.as_deref(), &attachments)
             })
             .await;
 

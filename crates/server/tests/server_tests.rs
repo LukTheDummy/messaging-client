@@ -5,8 +5,8 @@ use axum::http::{Request, StatusCode};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use messaging_protocol::{
-    AuthResponse, ClientFrame, HealthResponse, MessagesPageResponse, ServerFrame, WirePresence,
-    WireUser,
+    AuthResponse, ClientFrame, HealthResponse, MessagesPageResponse, ServerFrame, WireAttachment,
+    WireAttachmentKind, WirePresence, WireRgb, WireUser,
 };
 use messaging_server::config::ServerSettings;
 use messaging_server::{build_router, AppContext};
@@ -547,6 +547,7 @@ async fn ws_dm_dedup_messaging_permissions_typing_and_sqlite_persistence() {
             local_id: "loc_1".to_string(),
             content: "Hello Bob!".to_string(),
             reply_to: None,
+            attachments: Vec::new(),
         },
     )
     .await;
@@ -570,6 +571,7 @@ async fn ws_dm_dedup_messaging_permissions_typing_and_sqlite_persistence() {
             local_id: "loc_1".to_string(),
             content: "Hello Bob!".to_string(),
             reply_to: None,
+            attachments: Vec::new(),
         },
     )
     .await;
@@ -619,7 +621,7 @@ async fn ws_dm_dedup_messaging_permissions_typing_and_sqlite_persistence() {
         ServerFrame::MessageEdited { .. }
     ));
 
-    // Bob sends two messages (first is a reply), then marks read.
+    // Bob sends two messages (first is a reply, second has both Image and File attachments).
     send_frame(
         &mut b_sink,
         &ClientFrame::SendMessage {
@@ -627,6 +629,7 @@ async fn ws_dm_dedup_messaging_permissions_typing_and_sqlite_persistence() {
             local_id: "bob_1".to_string(),
             content: "Reply 1".to_string(),
             reply_to: Some(sent_msg.id.clone()),
+            attachments: Vec::new(),
         },
     )
     .await;
@@ -639,6 +642,24 @@ async fn ws_dm_dedup_messaging_permissions_typing_and_sqlite_persistence() {
         ServerFrame::MessageReceived { .. }
     ));
 
+    let expected_attachments = vec![
+        WireAttachment {
+            id: "att_img_1".to_string(),
+            filename: "preview.png".to_string(),
+            kind: WireAttachmentKind::Image {
+                width: 1280,
+                height: 720,
+                accent_color: WireRgb(88, 101, 242),
+            },
+            url: None,
+        },
+        WireAttachment {
+            id: "att_file_1".to_string(),
+            filename: "protocol.json".to_string(),
+            kind: WireAttachmentKind::File { size_bytes: 4096 },
+            url: None,
+        },
+    ];
     send_frame(
         &mut b_sink,
         &ClientFrame::SendMessage {
@@ -646,17 +667,23 @@ async fn ws_dm_dedup_messaging_permissions_typing_and_sqlite_persistence() {
             local_id: "bob_2".to_string(),
             content: "Message 2".to_string(),
             reply_to: None,
+            attachments: expected_attachments.clone(),
         },
     )
     .await;
     let bob_msg2 = match recv_frame(&mut b_stream).await {
-        ServerFrame::MessageSent { message, .. } => message,
+        ServerFrame::MessageSent { message, .. } => {
+            assert_eq!(message.attachments, expected_attachments);
+            message
+        }
         other => panic!("expected MessageSent, got {other:?}"),
     };
-    assert!(matches!(
-        recv_frame(&mut a_stream).await,
-        ServerFrame::MessageReceived { .. }
-    ));
+    match recv_frame(&mut a_stream).await {
+        ServerFrame::MessageReceived { message, .. } => {
+            assert_eq!(message.attachments, expected_attachments);
+        }
+        other => panic!("expected MessageReceived with attachments, got {other:?}"),
+    }
 
     // REST cursor pagination check.
     let (status, page1): (StatusCode, MessagesPageResponse) = http_json(
@@ -672,6 +699,7 @@ async fn ws_dm_dedup_messaging_permissions_typing_and_sqlite_persistence() {
     assert_eq!(page1.messages.len(), 2);
     assert_eq!(page1.messages[0].id, bob_msg1.id);
     assert_eq!(page1.messages[1].id, bob_msg2.id);
+    assert_eq!(page1.messages[1].attachments, expected_attachments);
 
     let (status, page2): (StatusCode, MessagesPageResponse) = http_json(
         &app,
@@ -765,7 +793,61 @@ async fn ws_dm_dedup_messaging_permissions_typing_and_sqlite_persistence() {
             assert_eq!(conversations[0].messages.len(), 2);
             assert_eq!(conversations[0].messages[0].content, "Reply 1");
             assert_eq!(conversations[0].messages[1].content, "Message 2");
+            assert_eq!(conversations[0].messages[1].attachments, expected_attachments);
         }
         other => panic!("expected persisted SyncSnapshot, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn seed_demo_data_populates_empty_db_only_once_and_serves_web_ui() {
+    let mut settings = ServerSettings::in_memory_for_tests();
+    settings.seed_demo = true;
+    let (_http, ws_url, ctx) = spawn_test_server(settings).await;
+
+    // Second call is a no-op because users already exist.
+    assert!(!ctx.db.seed_demo_data_if_empty().unwrap());
+
+    let app = build_router(ctx);
+    let html_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    let body = html_resp.into_body().collect().await.unwrap().to_bytes();
+    let html_str = String::from_utf8_lossy(&body);
+    assert!(html_str.contains("Relay"));
+
+    // Connect as seeded `@you` user and confirm 4 DMs with attachments & links arrive.
+    let ws = connect_ws(&ws_url, None).await;
+    let (mut sink, mut stream) = ws.split();
+    send_frame(
+        &mut sink,
+        &ClientFrame::Authenticate {
+            handle: "you".to_string(),
+            display_name: None,
+            auth_token: None,
+            presence: WirePresence::Online,
+        },
+    )
+    .await;
+
+    match recv_frame(&mut stream).await {
+        ServerFrame::SyncSnapshot {
+            current_user,
+            conversations,
+        } => {
+            assert_eq!(current_user.handle, "you");
+            assert_eq!(conversations.len(), 4);
+            let total_atts: usize = conversations
+                .iter()
+                .flat_map(|c| c.messages.iter())
+                .map(|m| m.attachments.len())
+                .sum();
+            assert_eq!(total_atts, 5);
+        }
+        other => panic!("expected seeded SyncSnapshot, got {other:?}"),
+    }
+}
+

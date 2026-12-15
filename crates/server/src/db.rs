@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use messaging_protocol::{
-    normalize_handle, WireConversation, WireMessage, WireMessageDelivery, WirePresence, WireRgb,
-    WireUser, MAX_MESSAGE_LEN,
+    normalize_handle, WireAttachment, WireAttachmentKind, WireConversation, WireMessage,
+    WireMessageDelivery, WirePresence, WireRgb, WireUser, MAX_MESSAGE_LEN,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -171,7 +171,8 @@ impl Database {
                 content TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 edited_at TEXT,
-                reply_to TEXT
+                reply_to TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]'
             );
 
             CREATE INDEX IF NOT EXISTS idx_messages_conv_created
@@ -182,6 +183,27 @@ impl Database {
                 WHERE client_local_id IS NOT NULL;
             ",
         )?;
+
+        let mut stmt = conn.prepare("PRAGMA table_info(messages)")?;
+        let mut rows = stmt.query([])?;
+        let mut has_attachments_col = false;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "attachments_json" {
+                has_attachments_col = true;
+                break;
+            }
+        }
+        drop(rows);
+        drop(stmt);
+
+        if !has_attachments_col {
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
+        }
+
         Ok(())
     }
 
@@ -209,8 +231,11 @@ impl Database {
     fn row_to_message(row: &rusqlite::Row<'_>) -> Result<WireMessage, DbError> {
         let created_raw: String = row.get("created_at")?;
         let edited_raw: Option<String> = row.get("edited_at")?;
+        let attachments_raw: String = row.get("attachments_json")?;
         let created_at = parse_ts(&created_raw)?;
         let edited_at = edited_raw.as_deref().map(parse_ts).transpose()?;
+        let attachments: Vec<WireAttachment> = serde_json::from_str(&attachments_raw)
+            .map_err(|e| DbError::Internal(format!("Invalid attachments JSON in DB: {e}")))?;
         Ok(WireMessage {
             id: row.get("id")?,
             conversation_id: row.get("conversation_id")?,
@@ -219,6 +244,7 @@ impl Database {
             created_at,
             edited_at,
             reply_to: row.get("reply_to")?,
+            attachments,
             delivery: WireMessageDelivery::Sent,
         })
     }
@@ -702,7 +728,7 @@ impl Database {
         max_history: usize,
     ) -> Result<Vec<WireMessage>, DbError> {
         let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to
+            "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to, attachments_json
              FROM messages
              WHERE conversation_id = ?1
              ORDER BY created_at DESC, rowid DESC
@@ -885,9 +911,10 @@ impl Database {
         local_id: &str,
         content: &str,
         reply_to: Option<&str>,
+        attachments: &[WireAttachment],
     ) -> Result<(WireMessage, String, bool), DbError> {
         let trimmed = content.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && attachments.is_empty() {
             return Err(DbError::BadRequest(
                 "Message content cannot be empty".to_string(),
             ));
@@ -897,6 +924,36 @@ impl Database {
                 "Message exceeds maximum length of {MAX_MESSAGE_LEN} characters"
             )));
         }
+        if attachments.len() > 10 {
+            return Err(DbError::BadRequest(
+                "Message cannot exceed 10 attachments".to_string(),
+            ));
+        }
+
+        let clean_attachments: Vec<WireAttachment> = attachments
+            .iter()
+            .map(|a| WireAttachment {
+                id: if a.id.trim().is_empty() {
+                    Uuid::new_v4().to_string()
+                } else {
+                    a.id.trim().to_string()
+                },
+                filename: if a.filename.trim().is_empty() {
+                    "attachment".to_string()
+                } else {
+                    a.filename.trim().to_string()
+                },
+                kind: a.kind.clone(),
+                url: a
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+            })
+            .collect();
+        let attachments_json = serde_json::to_string(&clean_attachments)
+            .map_err(|e| DbError::Internal(format!("Failed to serialize attachments: {e}")))?;
 
         let mut conn = self.conn.lock().expect("db mutex poisoned");
         let tx = conn.transaction()?;
@@ -926,7 +983,7 @@ impl Database {
         if let Some(lid) = local_id_opt {
             let existing = tx
                 .query_row(
-                    "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to
+                    "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to, attachments_json
                      FROM messages
                      WHERE conversation_id = ?1 AND sender_id = ?2 AND client_local_id = ?3",
                     params![conversation_id, sender_id, lid],
@@ -961,8 +1018,8 @@ impl Database {
         let created_str = fmt_ts(created_at);
 
         tx.execute(
-            "INSERT INTO messages (id, conversation_id, sender_id, client_local_id, content, created_at, edited_at, reply_to)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+            "INSERT INTO messages (id, conversation_id, sender_id, client_local_id, content, created_at, edited_at, reply_to, attachments_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)",
             params![
                 msg_id,
                 conversation_id,
@@ -970,7 +1027,8 @@ impl Database {
                 local_id_opt,
                 trimmed,
                 created_str,
-                clean_reply
+                clean_reply,
+                attachments_json
             ],
         )?;
 
@@ -991,6 +1049,7 @@ impl Database {
             created_at,
             edited_at: None,
             reply_to: clean_reply,
+            attachments: clean_attachments,
             delivery: WireMessageDelivery::Sent,
         };
         Ok((msg, peer_id, false))
@@ -1187,7 +1246,7 @@ impl Database {
             };
 
             let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to
+                "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to, attachments_json
                  FROM messages
                  WHERE conversation_id = ?1
                    AND (created_at < ?2 OR (created_at = ?2 AND rowid < ?3))
@@ -1200,7 +1259,7 @@ impl Database {
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to
+                "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to, attachments_json
                  FROM messages
                  WHERE conversation_id = ?1
                  ORDER BY created_at DESC, rowid DESC
@@ -1215,4 +1274,285 @@ impl Database {
         messages.reverse();
         Ok(messages)
     }
+
+    /// Seeds initial demo users, 1:1 DMs, links, images, and file attachments when the database is empty.
+    pub fn seed_demo_data_if_empty(&self) -> Result<bool, DbError> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let existing_users: i64 =
+            conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        if existing_users > 0 {
+            return Ok(false);
+        }
+
+        let now = Utc::now();
+        let tx = conn.transaction()?;
+
+        struct SeedUser<'a> {
+            id: &'a str,
+            handle: &'a str,
+            display_name: &'a str,
+            presence: &'a str,
+            status_text: Option<&'a str>,
+            about_me: &'a str,
+            member_since: &'a str,
+            avatar: (u8, u8, u8),
+            banner: (u8, u8, u8),
+        }
+
+        let users = [
+            SeedUser {
+                id: "user_me",
+                handle: "you",
+                display_name: "You",
+                presence: "online",
+                status_text: Some("Testing Relay in Rust"),
+                about_me: "Exploring real-time 1:1 DMs, replies, and search over WebSockets.",
+                member_since: "Dec 2026",
+                avatar: (88, 101, 242),
+                banner: (64, 78, 237),
+            },
+            SeedUser {
+                id: "user_maya",
+                handle: "mayalin",
+                display_name: "Maya Lin",
+                presence: "online",
+                status_text: Some("Waiting for server deploy"),
+                about_me: "Systems engineer. Rust enthusiast and late-night coffee drinker.",
+                member_since: "Mar 2025",
+                avatar: (59, 165, 93),
+                banner: (35, 118, 69),
+            },
+            SeedUser {
+                id: "user_devon",
+                handle: "devonp",
+                display_name: "Devon Park",
+                presence: "idle",
+                status_text: Some("Reviewing protocol framing"),
+                about_me: "Backend & networking nerd. Keeps packets tidy.",
+                member_since: "Jul 2024",
+                avatar: (235, 69, 158),
+                banner: (168, 41, 110),
+            },
+            SeedUser {
+                id: "user_sora",
+                handle: "sora_t",
+                display_name: "Sora Takahashi",
+                presence: "dnd",
+                status_text: Some("Deep work — ping if urgent"),
+                about_me: "Interface designer obsessed with crisp dark mode contrast.",
+                member_since: "Jan 2025",
+                avatar: (250, 166, 26),
+                banner: (186, 117, 16),
+            },
+            SeedUser {
+                id: "user_alex",
+                handle: "arivera",
+                display_name: "Alex Rivera",
+                presence: "offline",
+                status_text: None,
+                about_me: "Rustacean & retro synth collector.",
+                member_since: "Nov 2023",
+                avatar: (0, 176, 244),
+                banner: (16, 110, 158),
+            },
+        ];
+
+        for u in users {
+            tx.execute(
+                "INSERT INTO users (
+                    id, handle, display_name, password_hash, preferred_presence,
+                    status_text, about_me, member_since,
+                    avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b, created_at
+                 ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    u.id,
+                    u.handle,
+                    u.display_name,
+                    u.presence,
+                    u.status_text,
+                    u.about_me,
+                    u.member_since,
+                    u.avatar.0,
+                    u.avatar.1,
+                    u.avatar.2,
+                    u.banner.0,
+                    u.banner.1,
+                    u.banner.2,
+                    fmt_ts(now - ChronoDuration::days(3))
+                ],
+            )?;
+        }
+
+        let convs = [
+            ("dm_maya", "user_me", "user_maya", 0_i64, 1_i64, "Ping once WebSocket auth is live."),
+            ("dm_devon", "user_devon", "user_me", 1_i64, 0_i64, ""),
+            ("dm_sora", "user_me", "user_sora", 0_i64, 0_i64, ""),
+            ("dm_alex", "user_alex", "user_me", 0_i64, 0_i64, ""),
+        ];
+
+        for (cid, user_a, user_b, unread_for_me, pinned_for_me, note_for_me) in convs {
+            let (ua, ub) = if user_a < user_b {
+                (user_a, user_b)
+            } else {
+                (user_b, user_a)
+            };
+            let peer = if user_a == "user_me" { user_b } else { user_a };
+            tx.execute(
+                "INSERT INTO conversations (id, user_a_id, user_b_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![cid, ua, ub, fmt_ts(now - ChronoDuration::days(3))],
+            )?;
+            tx.execute(
+                "INSERT INTO conversation_members (conversation_id, user_id, unread_count, pinned, note)
+                 VALUES (?1, 'user_me', ?2, ?3, ?4)",
+                params![cid, unread_for_me, pinned_for_me, note_for_me],
+            )?;
+            tx.execute(
+                "INSERT INTO conversation_members (conversation_id, user_id, unread_count, pinned, note)
+                 VALUES (?1, ?2, 0, 0, '')",
+                params![cid, peer],
+            )?;
+        }
+
+        let msg_102_atts = serde_json::to_string(&vec![WireAttachment {
+            id: "att_ui_mockup".to_string(),
+            filename: "ui_layout_preview.png".to_string(),
+            kind: WireAttachmentKind::Image {
+                width: 1280,
+                height: 800,
+                accent_color: WireRgb(88, 101, 242),
+            },
+            url: None,
+        }])
+        .map_err(|e| DbError::Internal(e.to_string()))?;
+
+        let msg_104_atts = serde_json::to_string(&vec![
+            WireAttachment {
+                id: "att_palette".to_string(),
+                filename: "discord_dark_palette.png".to_string(),
+                kind: WireAttachmentKind::Image {
+                    width: 960,
+                    height: 540,
+                    accent_color: WireRgb(35, 165, 90),
+                },
+                url: None,
+            },
+            WireAttachment {
+                id: "att_schema".to_string(),
+                filename: "ws_protocol_spec.json".to_string(),
+                kind: WireAttachmentKind::File { size_bytes: 18_432 },
+                url: None,
+            },
+        ])
+        .map_err(|e| DbError::Internal(e.to_string()))?;
+
+        let msg_201_atts = serde_json::to_string(&vec![WireAttachment {
+            id: "att_bench".to_string(),
+            filename: "latency_trace.log".to_string(),
+            kind: WireAttachmentKind::File {
+                size_bytes: 245_760,
+            },
+            url: None,
+        }])
+        .map_err(|e| DbError::Internal(e.to_string()))?;
+
+        let msg_301_atts = serde_json::to_string(&vec![WireAttachment {
+            id: "att_spacing".to_string(),
+            filename: "sidebar_spacing_guide.png".to_string(),
+            kind: WireAttachmentKind::Image {
+                width: 1024,
+                height: 640,
+                accent_color: WireRgb(235, 69, 158),
+            },
+            url: None,
+        }])
+        .map_err(|e| DbError::Internal(e.to_string()))?;
+
+        let msgs = [
+            (
+                "msg_101",
+                "dm_maya",
+                "user_maya",
+                "Hey! How is the new Rust messaging client coming along?",
+                now - ChronoDuration::hours(26),
+                None,
+                "[]",
+            ),
+            (
+                "msg_102",
+                "dm_maya",
+                "user_me",
+                "Getting the 1:1 Discord-style UI wired up and connected to the new Rust WebSocket backend!",
+                now - ChronoDuration::minutes(48),
+                Some("msg_101"),
+                msg_102_atts.as_str(),
+            ),
+            (
+                "msg_103",
+                "dm_maya",
+                "user_maya",
+                "Nice! That dark palette feels super clean already. Here is the client framework reference: https://docs.rs/eframe/latest/eframe/",
+                now - ChronoDuration::minutes(46),
+                None,
+                "[]",
+            ),
+            (
+                "msg_104",
+                "dm_maya",
+                "user_maya",
+                "Also attached the packet schema and palette preview — try Search (Ctrl+K) to filter Messages, Images, Links, or Files, or click Split View to chat live as two users!",
+                now - ChronoDuration::minutes(45),
+                None,
+                msg_104_atts.as_str(),
+            ),
+            (
+                "msg_201",
+                "dm_devon",
+                "user_devon",
+                "Let me know when the Axum + SQLite server is running — benchmark notes & repo: https://github.com/LukTheDummy/messaging-client",
+                now - ChronoDuration::minutes(14),
+                None,
+                msg_201_atts.as_str(),
+            ),
+            (
+                "msg_301",
+                "dm_sora",
+                "user_sora",
+                "Love the #1E1F22 rail + #2B2D31 sidebar + #313338 chat contrast. Here's a spacing reference!",
+                now - ChronoDuration::hours(4),
+                None,
+                msg_301_atts.as_str(),
+            ),
+            (
+                "msg_401",
+                "dm_alex",
+                "user_me",
+                "Catch up tomorrow once the server is up?",
+                now - ChronoDuration::days(2),
+                None,
+                "[]",
+            ),
+            (
+                "msg_402",
+                "dm_alex",
+                "user_alex",
+                "Sounds good, ping me anytime!",
+                now - ChronoDuration::days(2) + ChronoDuration::minutes(3),
+                None,
+                "[]",
+            ),
+        ];
+
+        for (id, cid, sender, content, ts, reply_to, atts) in msgs {
+            tx.execute(
+                "INSERT INTO messages (id, conversation_id, sender_id, client_local_id, content, created_at, edited_at, reply_to, attachments_json)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, NULL, ?6, ?7)",
+                params![id, cid, sender, content, fmt_ts(ts), reply_to, atts],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(true)
+    }
 }
+

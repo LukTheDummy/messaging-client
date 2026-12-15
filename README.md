@@ -16,19 +16,20 @@ A pure-Rust desktop 1:1 direct-messaging client styled after Discord's dark UI, 
   - **1:1 Chat Feed (`#313338`)**: DM intro banner, centered date dividers, Discord-style message grouping, reply quote spines, hover actions (`Reply`, `Edit`, `Delete`), in-chat search, typing indicator, and `#383A40` rounded composer (`Enter` sends, `Shift+Enter` newline, `Esc` cancels edit/reply).
   - **Collapsible User Profile Panel (`#232428`)**: Banner color, overlapping circular avatar with cutout presence indicator, About Me, Member Since, and editable per-contact Notes.
 - **Rust Backend (`crates/server`)**:
-  - Real-time 1:1 DMs over WebSockets (`/ws`) with idempotent `local_id` deduplication, replies, edits, deletions, read receipts, auto-expiring typing indicators, and online/idle/DND/offline presence propagation.
+  - Real-time 1:1 DMs over WebSockets (`/ws`) with idempotent `local_id` deduplication, replies, edits, deletions, image/file attachment persistence, read receipts, auto-expiring typing indicators, and online/idle/DND/offline presence propagation.
   - Offline-capable message delivery: messages sent to an offline or not-yet-connected handle are stored in SQLite and delivered in `SyncSnapshot` as soon as they connect.
   - Optional account registration/login (`POST /api/auth/register`, `POST /api/auth/login`) with Argon2 password hashes, or zero-config handle-based connection in local dev mode.
+  - Built-in live WebSocket browser test UI served at `GET /` (with a 2-user Split View, Discord-style search drawer across Messages/Images/Links/Files, and attachment composer).
 
 ## Running the Backend Server
 
-Start the Rust messaging server:
+Start the Rust messaging server (optionally seeding demo DMs/attachments when the database is empty):
 
 ```bash
-cargo run -p messaging-server
+RELAY_SEED_DEMO=true cargo run -p messaging-server
 ```
 
-By default it listens on `127.0.0.1:8080` (`ws://127.0.0.1:8080/ws`) and stores data in `relay.db`.
+By default it listens on `127.0.0.1:8080` (`http://127.0.0.1:8080/` for the built-in browser test client and `ws://127.0.0.1:8080/ws` for WebSockets) and stores data in `relay.db`.
 
 ### Server Environment Variables
 
@@ -40,6 +41,7 @@ By default it listens on `127.0.0.1:8080` (`ws://127.0.0.1:8080/ws`) and stores 
 | `RELAY_REQUIRE_AUTH` | `false` | Set `true` to require registered Bearer session tokens (or `RELAY_SERVER_SECRET`) for `/ws` |
 | `RELAY_MAX_HISTORY` | `200` | Maximum recent messages loaded per conversation in `SyncSnapshot` |
 | `RELAY_TYPING_TTL_SECS` | `4` | Seconds before an active typing indicator automatically expires |
+| `RELAY_SEED_DEMO` | `false` | Set `true` to seed initial demo users, DMs, links, and attachments when the DB is empty |
 
 ## Running the Desktop Client
 
@@ -61,6 +63,7 @@ You can also pass `MESSAGING_AUTH_TOKEN=<token>` or switch between Demo Mode and
 
 ### REST Endpoints
 
+- `GET /` — Embedded live Relay browser client (single-user or 2-user Split View testing).
 - `GET /health` — Server status, crate version, and connected `online_users` count.
 - `POST /api/auth/register` — Register a handle with Argon2 password hashing (`{ handle, display_name?, password }`) and receive `{ user, token }`.
 - `POST /api/auth/login` — Authenticate a registered account (`{ handle, password }`) and receive `{ user, token }`.

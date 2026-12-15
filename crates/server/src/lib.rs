@@ -3,6 +3,7 @@ pub mod config;
 pub mod db;
 pub mod hub;
 pub mod rest;
+pub mod web;
 pub mod ws;
 
 use std::sync::Arc;
@@ -26,6 +27,9 @@ pub struct AppContext {
 impl AppContext {
     pub fn from_settings(settings: ServerSettings) -> Result<Self, DbError> {
         let db = Database::open(&settings.db_path)?;
+        if settings.seed_demo {
+            db.seed_demo_data_if_empty()?;
+        }
         Ok(Self {
             settings,
             db,
@@ -36,6 +40,7 @@ impl AppContext {
 
 pub fn build_router(ctx: AppContext) -> Router {
     Router::new()
+        .route("/", get(web::index))
         .route("/health", get(rest::health))
         .route("/ws", get(ws::ws_handler))
         .route("/api/auth/register", post(rest::register))

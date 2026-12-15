@@ -9,6 +9,7 @@ pub struct ServerSettings {
     pub require_auth: bool,
     pub max_history: usize,
     pub typing_ttl_secs: u64,
+    pub seed_demo: bool,
 }
 
 impl ServerSettings {
@@ -47,6 +48,11 @@ impl ServerSettings {
             .map(|n| n.max(1))
             .unwrap_or(4);
 
+        let seed_demo = env::var("RELAY_SEED_DEMO")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
         Self {
             bind_addr,
             db_path,
@@ -54,6 +60,7 @@ impl ServerSettings {
             require_auth,
             max_history,
             typing_ttl_secs,
+            seed_demo,
         }
     }
 
@@ -65,6 +72,7 @@ impl ServerSettings {
             require_auth: false,
             max_history: 200,
             typing_ttl_secs: 4,
+            seed_demo: false,
         }
     }
 }

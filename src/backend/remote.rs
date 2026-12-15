@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use messaging_protocol::{
-    ClientFrame, ServerFrame, WireConversation, WireMessage, WireMessageDelivery, WirePresence,
-    WireRgb, WireUser,
+    ClientFrame, ServerFrame, WireAttachment, WireAttachmentKind, WireConversation, WireMessage,
+    WireMessageDelivery, WirePresence, WireRgb, WireUser,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -14,8 +14,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::backend::{BackendCommand, BackendEvent, MessagingBackend};
 use crate::models::{
-    ConnectionState, ConversationId, DirectConversation, Message, MessageDelivery, MessageId,
-    Presence, Rgb, ServerConfig, User, UserId,
+    Attachment, AttachmentKind, ConnectionState, ConversationId, DirectConversation, Message,
+    MessageDelivery, MessageId, Presence, Rgb, ServerConfig, User, UserId,
 };
 
 enum WorkerControl {
@@ -481,6 +481,7 @@ fn command_to_frame(
                 local_id: local_id.0,
                 content,
                 reply_to: reply_to.map(|id| id.0),
+                attachments: Vec::new(),
             })
         }
         BackendCommand::EditMessage {
@@ -689,6 +690,27 @@ fn from_wire_user(u: WireUser) -> User {
     }
 }
 
+fn from_wire_attachment(a: WireAttachment) -> Attachment {
+    let kind = match a.kind {
+        WireAttachmentKind::Image {
+            width,
+            height,
+            accent_color,
+        } => AttachmentKind::Image {
+            width,
+            height,
+            accent_color: from_wire_rgb(accent_color),
+        },
+        WireAttachmentKind::File { size_bytes } => AttachmentKind::File { size_bytes },
+    };
+    Attachment {
+        id: a.id,
+        filename: a.filename,
+        kind,
+        url: a.url,
+    }
+}
+
 fn from_wire_message(m: WireMessage) -> Message {
     Message {
         id: MessageId::new(m.id),
@@ -698,6 +720,7 @@ fn from_wire_message(m: WireMessage) -> Message {
         created_at: m.created_at,
         edited_at: m.edited_at,
         reply_to: m.reply_to.map(MessageId::new),
+        attachments: m.attachments.into_iter().map(from_wire_attachment).collect(),
         delivery: from_wire_delivery(m.delivery),
     }
 }

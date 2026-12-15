@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use messaging_client::models::{BackendMode, ServerConfig};
 use messaging_client::ui::DiscordClientApp;
 

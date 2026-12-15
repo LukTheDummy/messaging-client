@@ -252,11 +252,20 @@ impl AppState {
                 message,
             } => {
                 let is_active = self.active_conversation_id.as_ref() == Some(&conversation_id);
+                let mut inserted = false;
                 if let Some(conv) = self.conversation_mut(&conversation_id) {
-                    conv.messages.push(message);
-                    if !is_active {
-                        conv.unread_count += 1;
+                    if !conv.messages.iter().any(|m| m.id == message.id) {
+                        conv.messages.push(message);
+                        inserted = true;
+                        if !is_active {
+                            conv.unread_count += 1;
+                        }
                     }
+                }
+                if inserted && is_active {
+                    self.backend.send_command(BackendCommand::MarkRead {
+                        conversation_id: conversation_id.clone(),
+                    });
                 }
                 self.sort_conversations();
                 if is_active {
@@ -302,6 +311,13 @@ impl AppState {
                     self.conversations.insert(0, conv);
                 }
                 self.select_conversation(id);
+            }
+            BackendEvent::IncomingConversation(conv) => {
+                let id = conv.id.clone();
+                if !self.conversations.iter().any(|c| c.id == id) {
+                    self.conversations.push(conv);
+                    self.sort_conversations();
+                }
             }
             BackendEvent::PeerTyping {
                 conversation_id,
@@ -502,7 +518,18 @@ impl AppState {
 
     pub fn set_current_draft(&mut self, text: String) {
         if let Some(id) = self.active_conversation_id.clone() {
-            self.drafts.insert(id, text);
+            let changed = self
+                .drafts
+                .get(&id)
+                .map(|prev| prev != &text)
+                .unwrap_or(!text.is_empty());
+            let should_notify_typing =
+                changed && !text.trim().is_empty() && self.editing.is_none();
+            self.drafts.insert(id.clone(), text);
+            if should_notify_typing {
+                self.backend
+                    .send_command(BackendCommand::SendTyping { conversation_id: id });
+            }
         }
     }
 

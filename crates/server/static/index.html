@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Relay — Direct Messages</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%235865F2'/><text x='16' y='21' text-anchor='middle' fill='white' font-family='sans-serif' font-size='15' font-weight='bold'>R</text></svg>" />
   <meta name="description" content="Discord-inspired 1:1 direct messaging client connected to the Relay Rust WebSocket and SQLite backend." />
   <style>
     :root {
@@ -595,19 +596,19 @@
     }
 
     .header-search-input {
-      width: 170px;
+      width: 148px;
       height: 28px;
       border-radius: 4px;
       border: 1px solid transparent;
       background: var(--bg-rail);
       color: var(--text-primary);
-      padding: 0 26px 0 9px;
+      padding: 0 24px 0 9px;
       font-size: 12.5px;
       outline: none;
       transition: width 150ms ease, border-color 150ms ease;
     }
     .header-search-input:focus {
-      width: 220px;
+      width: 190px;
       border-color: var(--blurple);
     }
     .header-search-input::placeholder { color: var(--text-muted); }
@@ -635,9 +636,8 @@
     .chat-feed {
       flex: 1;
       overflow-y: auto;
-      padding: 16px 0 8px 0;
-      display: flex;
-      flex-direction: column;
+      padding: 16px 0 12px 0;
+      display: block;
     }
 
     .dm-intro {
@@ -1290,7 +1290,7 @@
     }
 
     .empty-state {
-      flex: 1;
+      min-height: 100%;
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -2081,7 +2081,7 @@
           const accent = rgbCss(att.kind.accent_color);
           return `<div class="att-image-card">
             <div class="att-image-preview" style="background:linear-gradient(135deg, ${accent}, #1E1F22);">
-              <span style="font-size:20px;">🖼</span>
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
               <span>${escapeHtml(att.filename)}</span>
             </div>
             <div class="att-image-meta">

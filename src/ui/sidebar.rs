@@ -127,6 +127,7 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut AppState) {
                                 theme::BG_SIDEBAR
                             };
 
+                            let ctx = ui.ctx().clone();
                             let painter = ui.painter();
                             if is_selected || hovered {
                                 painter.rect_filled(row_rect, CornerRadius::same(4), row_bg);
@@ -134,24 +135,15 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut AppState) {
 
                             // Avatar + presence badge.
                             let avatar_center = Pos2::new(row_rect.left() + 24.0, row_rect.center().y);
-                            let avatar_radius = 16.0;
-                            painter.circle_filled(
-                                avatar_center,
-                                avatar_radius,
-                                conv.peer.avatar_color.to_color32(),
-                            );
-                            painter.text(
-                                avatar_center,
-                                egui::Align2::CENTER_CENTER,
-                                conv.peer.initials(),
-                                egui::FontId::proportional(13.0),
-                                egui::Color32::WHITE,
-                            );
-                            widgets::paint_presence_dot(
+                            let avatar_rect = Rect::from_center_size(avatar_center, Vec2::splat(32.0));
+                            widgets::paint_avatar_in_rect(
+                                &ctx,
                                 painter,
-                                Pos2::new(avatar_center.x + 11.5, avatar_center.y + 11.5),
-                                4.5,
-                                conv.peer.presence,
+                                avatar_rect,
+                                &conv.peer.initials(),
+                                conv.peer.avatar_color.to_color32(),
+                                conv.peer.avatar_image.as_deref(),
+                                Some(conv.peer.presence),
                                 row_bg,
                             );
 
@@ -298,6 +290,7 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut AppState) {
                     32.0,
                     &state.current_user.initials(),
                     state.current_user.avatar_color.to_color32(),
+                    state.current_user.avatar_image.as_deref(),
                     Some(state.current_user.presence),
                     theme::BG_USER_PANEL,
                 )
@@ -308,6 +301,7 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut AppState) {
                     ui.memory_mut(|mem| mem.toggle_popup(popup_id));
                 }
 
+                let mut open_edit_profile = false;
                 egui::popup_above_or_below_widget(
                     ui,
                     popup_id,
@@ -315,7 +309,7 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut AppState) {
                     egui::AboveOrBelow::Above,
                     egui::PopupCloseBehavior::CloseOnClick,
                     |ui| {
-                        ui.set_min_width(160.0);
+                        ui.set_min_width(168.0);
                         ui.label(
                             RichText::new("SET STATUS")
                                 .color(theme::TEXT_MUTED)
@@ -341,34 +335,71 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut AppState) {
                                 }
                             });
                         }
+                        ui.separator();
+                        if ui.button("Edit Profile").clicked() {
+                            open_edit_profile = true;
+                        }
                     },
                 );
 
-                // Display name + handle/status.
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(
-                        RichText::new(truncate_preview(&state.current_user.display_name, 14))
-                            .color(theme::TEXT_PRIMARY)
-                            .strong()
-                            .size(13.0),
-                    );
-                    let sub = match &state.connection {
-                        ConnectionState::MockLocal => {
-                            format!("@{} · Demo", state.current_user.handle)
+                // Clickable display name + status/handle -> opens Edit Profile modal.
+                let name_w = (ui.available_width() - 36.0).max(60.0);
+                let (name_rect, name_resp) =
+                    ui.allocate_exact_size(Vec2::new(name_w, 36.0), Sense::click());
+                if ui.is_rect_visible(name_rect) {
+                    let p = ui.painter();
+                    if name_resp.hovered() {
+                        p.rect_filled(name_rect, CornerRadius::same(4), theme::BG_HOVER);
+                    }
+                    let sub = if let Some(st) = state
+                        .current_user
+                        .status_text
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        st.to_string()
+                    } else {
+                        match &state.connection {
+                            ConnectionState::MockLocal => {
+                                format!("@{} · Demo", state.current_user.handle)
+                            }
+                            ConnectionState::Connected { .. } => {
+                                format!("@{}", state.current_user.handle)
+                            }
+                            ConnectionState::Connecting => "Connecting...".to_string(),
+                            ConnectionState::Disconnected { .. } => "Server offline".to_string(),
                         }
-                        ConnectionState::Connected { .. } => {
-                            format!("@{}", state.current_user.handle)
-                        }
-                        ConnectionState::Connecting => "Connecting...".to_string(),
-                        ConnectionState::Disconnected { .. } => "Server offline".to_string(),
                     };
-                    ui.label(
-                        RichText::new(truncate_preview(&sub, 18))
-                            .color(theme::TEXT_MUTED)
-                            .size(11.0),
+
+                    let clip = Rect::from_min_max(
+                        Pos2::new(name_rect.left() + 4.0, name_rect.top()),
+                        Pos2::new((name_rect.right() - 4.0).max(name_rect.left() + 10.0), name_rect.bottom()),
                     );
-                });
+                    let tp = p.with_clip_rect(clip);
+                    tp.text(
+                        Pos2::new(name_rect.left() + 4.0, name_rect.top() + 11.0),
+                        egui::Align2::LEFT_CENTER,
+                        truncate_preview(&state.current_user.display_name, 16),
+                        egui::FontId::proportional(13.0),
+                        theme::TEXT_PRIMARY,
+                    );
+                    tp.text(
+                        Pos2::new(name_rect.left() + 4.0, name_rect.top() + 26.0),
+                        egui::Align2::LEFT_CENTER,
+                        truncate_preview(&sub, 20),
+                        egui::FontId::proportional(11.0),
+                        theme::TEXT_MUTED,
+                    );
+                }
+                if name_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click to customize profile")
+                    .clicked()
+                    || open_edit_profile
+                {
+                    state.open_edit_profile_modal();
+                }
 
                 // Right-aligned settings gear button.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

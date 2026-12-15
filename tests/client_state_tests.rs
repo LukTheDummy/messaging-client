@@ -166,3 +166,113 @@ fn sectioned_search_filters_messages_images_links_and_files() {
     assert_eq!(state.highlighted_message.as_ref(), Some(&other_hit.message.id));
 }
 
+fn synthetic_png_bytes(w: u32, h: u32) -> Vec<u8> {
+    use image::codecs::png::PngEncoder;
+    use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+
+    let mut img = RgbaImage::new(w, h);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = Rgba([((x * 7) % 255) as u8, ((y * 11) % 255) as u8, 220, 255]);
+    }
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(img.as_raw(), w, h, ExtendedColorType::Rgba8)
+        .unwrap();
+    bytes
+}
+
+#[test]
+fn edit_profile_updates_name_bio_colors_and_images_in_mock_mode() {
+    use messaging_client::models::{ProfileImageTarget, Rgb};
+    use messaging_client::state::ActiveModal;
+
+    let mut state = AppState::new(ServerConfig::default());
+    state.open_edit_profile_modal();
+    assert_eq!(state.modal, ActiveModal::EditProfile);
+    assert!(!state.is_profile_draft_dirty());
+
+    state.profile_draft.display_name = "Lucas Dev".to_string();
+    state.profile_draft.status_text = "Testing profile customization".to_string();
+    state.profile_draft.about_me = "Building a 1:1 Discord clone in Rust.".to_string();
+    state.profile_draft.avatar_color = Rgb(235, 69, 158);
+    state.profile_draft.banner_color = Rgb(35, 118, 69);
+    state.apply_profile_image_bytes(ProfileImageTarget::Avatar, &synthetic_png_bytes(240, 180));
+    state.apply_profile_image_bytes(ProfileImageTarget::Banner, &synthetic_png_bytes(700, 300));
+    assert!(state.profile_draft.error.is_none());
+    assert!(state.is_profile_draft_dirty());
+
+    // Reset restores draft back to current_user.
+    state.reset_profile_draft();
+    assert!(!state.is_profile_draft_dirty());
+    assert!(state.current_user.avatar_image.is_none());
+
+    // Re-apply and save.
+    state.profile_draft.display_name = "  Lucas Dev  ".to_string();
+    state.profile_draft.status_text = "  Online & coding  ".to_string();
+    state.profile_draft.about_me = "  Building a 1:1 Discord clone in Rust.  ".to_string();
+    state.profile_draft.avatar_color = Rgb(235, 69, 158);
+    state.profile_draft.banner_color = Rgb(35, 118, 69);
+    state.apply_profile_image_bytes(ProfileImageTarget::Avatar, &synthetic_png_bytes(240, 180));
+    state.apply_profile_image_bytes(ProfileImageTarget::Banner, &synthetic_png_bytes(700, 300));
+    state.save_profile_draft();
+
+    assert_eq!(state.modal, ActiveModal::None);
+    assert_eq!(state.current_user.display_name, "Lucas Dev");
+    assert_eq!(state.config.display_name, "Lucas Dev");
+    assert_eq!(
+        state.current_user.status_text.as_deref(),
+        Some("Online & coding")
+    );
+    assert_eq!(
+        state.current_user.about_me,
+        "Building a 1:1 Discord clone in Rust."
+    );
+    assert_eq!(state.current_user.avatar_color, Rgb(235, 69, 158));
+    assert_eq!(state.current_user.banner_color, Rgb(35, 118, 69));
+    assert!(state
+        .current_user
+        .avatar_image
+        .as_deref()
+        .is_some_and(|u| u.starts_with("data:image/png;base64,")));
+    assert!(state
+        .current_user
+        .banner_image
+        .as_deref()
+        .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")));
+}
+
+#[test]
+fn edit_profile_modal_renders_cleanly_in_headless_egui() {
+    use messaging_client::models::ProfileImageTarget;
+    use messaging_client::ui::modals;
+
+    let ctx = egui::Context::default();
+    let mut state = AppState::new(ServerConfig::default());
+    state.open_edit_profile_modal();
+
+    for step in 0..3 {
+        if step == 1 {
+            state.apply_profile_image_bytes(
+                ProfileImageTarget::Avatar,
+                &synthetic_png_bytes(160, 160),
+            );
+            state.apply_profile_image_bytes(
+                ProfileImageTarget::Banner,
+                &synthetic_png_bytes(560, 224),
+            );
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1280.0, 800.0),
+            )),
+            time: Some(step as f64 * 0.016),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            modals::render_modals(ctx, &mut state);
+        });
+    }
+}
+
+

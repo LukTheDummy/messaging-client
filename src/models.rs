@@ -78,10 +78,23 @@ impl Presence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
+impl Default for Rgb {
+    fn default() -> Self {
+        Self(88, 101, 242)
+    }
+}
+
 impl Rgb {
     pub fn to_color32(self) -> egui::Color32 {
         egui::Color32::from_rgb(self.0, self.1, self.2)
     }
+}
+
+/// Target slot when picking or encoding a custom profile image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileImageTarget {
+    Avatar,
+    Banner,
 }
 
 /// Profile information for a user (either the local user or a 1:1 DM peer).
@@ -96,6 +109,10 @@ pub struct User {
     pub member_since: String,
     pub avatar_color: Rgb,
     pub banner_color: Rgb,
+    #[serde(default)]
+    pub avatar_image: Option<String>,
+    #[serde(default)]
+    pub banner_image: Option<String>,
 }
 
 impl User {

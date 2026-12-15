@@ -50,6 +50,8 @@ impl MockBackend {
             member_since: "Dec 2026".to_string(),
             avatar_color: Rgb(88, 101, 242),
             banner_color: Rgb(64, 78, 237),
+            avatar_image: None,
+            banner_image: None,
         };
 
         let maya = User {
@@ -62,6 +64,8 @@ impl MockBackend {
             member_since: "Mar 2025".to_string(),
             avatar_color: Rgb(59, 165, 93),
             banner_color: Rgb(35, 118, 69),
+            avatar_image: None,
+            banner_image: None,
         };
 
         let devon = User {
@@ -74,6 +78,8 @@ impl MockBackend {
             member_since: "Jul 2024".to_string(),
             avatar_color: Rgb(235, 69, 158),
             banner_color: Rgb(168, 41, 110),
+            avatar_image: None,
+            banner_image: None,
         };
 
         let sora = User {
@@ -86,6 +92,8 @@ impl MockBackend {
             member_since: "Jan 2025".to_string(),
             avatar_color: Rgb(250, 166, 26),
             banner_color: Rgb(186, 117, 16),
+            avatar_image: None,
+            banner_image: None,
         };
 
         let alex = User {
@@ -98,6 +106,8 @@ impl MockBackend {
             member_since: "Nov 2023".to_string(),
             avatar_color: Rgb(0, 176, 244),
             banner_color: Rgb(16, 110, 158),
+            avatar_image: None,
+            banner_image: None,
         };
 
         let conv_maya = ConversationId::new("dm_maya");
@@ -451,6 +461,8 @@ impl MessagingBackend for MockBackend {
                     member_since: "Dec 2026".to_string(),
                     avatar_color,
                     banner_color,
+                    avatar_image: None,
+                    banner_image: None,
                 };
                 let conv_id = ConversationId::random();
                 self.peers.push((conv_id.clone(), peer.clone()));
@@ -469,6 +481,23 @@ impl MessagingBackend for MockBackend {
                 self.current_user.presence = presence;
             }
             BackendCommand::SendTyping { .. } => {}
+            BackendCommand::UpdateProfile {
+                display_name,
+                status_text,
+                about_me,
+                avatar_color,
+                banner_color,
+                avatar_image,
+                banner_image,
+            } => {
+                self.current_user.display_name = display_name;
+                self.current_user.status_text = status_text;
+                self.current_user.about_me = about_me;
+                self.current_user.avatar_color = avatar_color;
+                self.current_user.banner_color = banner_color;
+                self.current_user.avatar_image = avatar_image;
+                self.current_user.banner_image = banner_image;
+            }
             BackendCommand::Reconnect { config } => {
                 if !config.display_name.trim().is_empty() {
                     self.current_user.display_name = config.display_name;

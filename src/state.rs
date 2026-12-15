@@ -1,11 +1,14 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc;
 
 use chrono::Utc;
+use messaging_protocol::MAX_BIO_LEN;
 
 use crate::backend::{create_backend, BackendCommand, BackendEvent, MessagingBackend};
 use crate::models::{
     ConnectionState, ConversationId, DirectConversation, Message, MessageDelivery, MessageId,
-    Presence, Rgb, ServerConfig, User, UserId,
+    Presence, ProfileImageTarget, Rgb, ServerConfig, User, UserId,
 };
 
 /// Active editing target in the message composer.
@@ -23,6 +26,34 @@ pub struct ReplyingTo {
     pub message_id: MessageId,
     pub author_name: String,
     pub preview: String,
+}
+
+/// Editable draft state inside the Discord-style Edit User Profile modal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileDraft {
+    pub display_name: String,
+    pub status_text: String,
+    pub about_me: String,
+    pub avatar_color: Rgb,
+    pub banner_color: Rgb,
+    pub avatar_image: Option<String>,
+    pub banner_image: Option<String>,
+    pub error: Option<String>,
+}
+
+impl ProfileDraft {
+    pub fn from_user(user: &User) -> Self {
+        Self {
+            display_name: user.display_name.clone(),
+            status_text: user.status_text.clone().unwrap_or_default(),
+            about_me: user.about_me.clone(),
+            avatar_color: user.avatar_color,
+            banner_color: user.banner_color,
+            avatar_image: user.avatar_image.clone(),
+            banner_image: user.banner_image.clone(),
+            error: None,
+        }
+    }
 }
 
 /// Discord-style sections inside the message search results drawer.
@@ -92,6 +123,7 @@ pub struct SearchHit {
     pub author_name: String,
     pub author_initials: String,
     pub author_color: Rgb,
+    pub author_avatar_image: Option<String>,
     pub message: Message,
 }
 
@@ -101,6 +133,7 @@ pub enum ActiveModal {
     None,
     NewDm,
     ServerSettings,
+    EditProfile,
 }
 
 /// Complete client application state (decoupled from egui rendering so it can be unit-tested).
@@ -127,6 +160,7 @@ pub struct AppState {
     /// Highlighted / scroll-target message when jumping from search results.
     pub highlighted_message: Option<MessageId>,
     pub scroll_to_message: Option<MessageId>,
+    pub(crate) scroll_to_message_passes: u8,
 
     /// Whether the right-hand Discord User Profile panel is visible.
     pub show_profile_panel: bool,
@@ -146,6 +180,8 @@ pub struct AppState {
     pub new_dm_handle: String,
     pub new_dm_display_name: String,
     pub settings_draft: ServerConfig,
+    pub profile_draft: ProfileDraft,
+    pending_file_pick: Option<(ProfileImageTarget, mpsc::Receiver<Option<PathBuf>>)>,
 
     backend: Box<dyn MessagingBackend>,
 }
@@ -168,7 +204,10 @@ impl AppState {
             member_since: "Dec 2026".to_string(),
             avatar_color: Rgb(88, 101, 242),
             banner_color: Rgb(64, 78, 237),
+            avatar_image: None,
+            banner_image: None,
         };
+        let initial_profile_draft = ProfileDraft::from_user(&fallback_user);
 
         let mut state = Self {
             settings_draft: config.clone(),
@@ -186,6 +225,7 @@ impl AppState {
             focus_search_requested: false,
             highlighted_message: None,
             scroll_to_message: None,
+            scroll_to_message_passes: 0,
             show_profile_panel: true,
             replying_to: None,
             editing: None,
@@ -194,6 +234,8 @@ impl AppState {
             modal: ActiveModal::None,
             new_dm_handle: String::new(),
             new_dm_display_name: String::new(),
+            profile_draft: initial_profile_draft,
+            pending_file_pick: None,
             backend,
         };
         state.poll_backend();
@@ -364,6 +406,7 @@ impl AppState {
         self.editing = None;
         self.highlighted_message = None;
         self.scroll_to_message = None;
+        self.scroll_to_message_passes = 0;
         self.scroll_to_bottom = true;
 
         if let Some(conv) = self.conversation_mut(&id) {
@@ -398,6 +441,7 @@ impl AppState {
         self.chat_search.clear();
         self.highlighted_message = None;
         self.scroll_to_message = None;
+        self.scroll_to_message_passes = 0;
     }
 
     /// Jump directly to a matched message from the search drawer and highlight it in chat.
@@ -407,6 +451,7 @@ impl AppState {
         }
         self.highlighted_message = Some(message_id.clone());
         self.scroll_to_message = Some(message_id);
+        self.scroll_to_message_passes = 2;
         self.scroll_to_bottom = false;
     }
 
@@ -499,6 +544,7 @@ impl AppState {
                     author_name: author.display_name.clone(),
                     author_initials: author.initials(),
                     author_color: author.avatar_color,
+                    author_avatar_image: author.avatar_image.clone(),
                     message: msg.clone(),
                 });
             }
@@ -671,6 +717,155 @@ impl AppState {
             .send_command(BackendCommand::SetPresence { presence });
     }
 
+    pub fn open_edit_profile_modal(&mut self) {
+        self.profile_draft = ProfileDraft::from_user(&self.current_user);
+        self.modal = ActiveModal::EditProfile;
+    }
+
+    pub fn reset_profile_draft(&mut self) {
+        self.profile_draft = ProfileDraft::from_user(&self.current_user);
+    }
+
+    pub fn is_profile_draft_dirty(&self) -> bool {
+        let draft = &self.profile_draft;
+        let user = &self.current_user;
+        let curr_status = user.status_text.as_deref().unwrap_or("");
+        draft.display_name != user.display_name
+            || draft.status_text != curr_status
+            || draft.about_me != user.about_me
+            || draft.avatar_color != user.avatar_color
+            || draft.banner_color != user.banner_color
+            || draft.avatar_image != user.avatar_image
+            || draft.banner_image != user.banner_image
+    }
+
+    pub fn is_picking_profile_image(&self) -> bool {
+        self.pending_file_pick.is_some()
+    }
+
+    pub fn start_profile_image_pick(&mut self, target: ProfileImageTarget) {
+        if self.pending_file_pick.is_some() {
+            return;
+        }
+        self.profile_draft.error = None;
+        let (tx, rx) = mpsc::channel();
+        let title = match target {
+            ProfileImageTarget::Avatar => "Choose Profile Picture",
+            ProfileImageTarget::Banner => "Choose Profile Banner",
+        };
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title(title)
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                .pick_file();
+            let _ = tx.send(picked);
+        });
+        self.pending_file_pick = Some((target, rx));
+    }
+
+    pub fn poll_profile_file_picker(&mut self) -> bool {
+        let Some((target, rx)) = self.pending_file_pick.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Some(path)) => {
+                match crate::ui::media::load_profile_image_from_path(&path, target) {
+                    Ok(encoded) => {
+                        match target {
+                            ProfileImageTarget::Avatar => {
+                                self.profile_draft.avatar_image = Some(encoded);
+                            }
+                            ProfileImageTarget::Banner => {
+                                self.profile_draft.banner_image = Some(encoded);
+                            }
+                        }
+                        self.profile_draft.error = None;
+                    }
+                    Err(err) => {
+                        self.profile_draft.error = Some(err);
+                    }
+                }
+                false
+            }
+            Ok(None) => false,
+            Err(mpsc::TryRecvError::Empty) => {
+                self.pending_file_pick = Some((target, rx));
+                true
+            }
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        }
+    }
+
+    pub fn apply_profile_image_bytes(&mut self, target: ProfileImageTarget, bytes: &[u8]) {
+        match crate::ui::media::encode_profile_image_from_bytes(bytes, target) {
+            Ok(encoded) => {
+                match target {
+                    ProfileImageTarget::Avatar => {
+                        self.profile_draft.avatar_image = Some(encoded);
+                    }
+                    ProfileImageTarget::Banner => {
+                        self.profile_draft.banner_image = Some(encoded);
+                    }
+                }
+                self.profile_draft.error = None;
+            }
+            Err(err) => {
+                self.profile_draft.error = Some(err);
+            }
+        }
+    }
+
+    pub fn save_profile_draft(&mut self) {
+        let trimmed_name = self.profile_draft.display_name.trim();
+        let display_name = if trimmed_name.is_empty() {
+            "You".to_string()
+        } else {
+            trimmed_name.to_string()
+        };
+
+        let trimmed_status = self.profile_draft.status_text.trim();
+        let status_text = if trimmed_status.is_empty() {
+            None
+        } else {
+            Some(trimmed_status.to_string())
+        };
+
+        let about_me: String = self
+            .profile_draft
+            .about_me
+            .trim()
+            .chars()
+            .take(MAX_BIO_LEN)
+            .collect();
+
+        let avatar_color = self.profile_draft.avatar_color;
+        let banner_color = self.profile_draft.banner_color;
+        let avatar_image = self.profile_draft.avatar_image.clone();
+        let banner_image = self.profile_draft.banner_image.clone();
+
+        self.current_user.display_name = display_name.clone();
+        self.current_user.status_text = status_text.clone();
+        self.current_user.about_me = about_me.clone();
+        self.current_user.avatar_color = avatar_color;
+        self.current_user.banner_color = banner_color;
+        self.current_user.avatar_image = avatar_image.clone();
+        self.current_user.banner_image = banner_image.clone();
+        self.config.display_name = display_name.clone();
+
+        self.backend.send_command(BackendCommand::UpdateProfile {
+            display_name,
+            status_text,
+            about_me,
+            avatar_color,
+            banner_color,
+            avatar_image,
+            banner_image,
+        });
+        self.poll_backend();
+        self.pending_file_pick = None;
+        self.modal = ActiveModal::None;
+    }
+
     pub fn open_settings_modal(&mut self) {
         self.settings_draft = self.config.clone();
         self.modal = ActiveModal::ServerSettings;
@@ -687,6 +882,9 @@ impl AppState {
             self.active_conversation_id = None;
             self.replying_to = None;
             self.editing = None;
+            self.highlighted_message = None;
+            self.scroll_to_message = None;
+            self.scroll_to_message_passes = 0;
             self.backend = create_backend(&new_config);
             self.poll_backend();
         } else {

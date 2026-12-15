@@ -54,6 +54,8 @@ impl RemoteBackend {
             member_since: "Dec 2026".to_string(),
             avatar_color: Rgb(88, 101, 242),
             banner_color: Rgb(64, 78, 237),
+            avatar_image: None,
+            banner_image: None,
         };
 
         initial_events.push_back(BackendEvent::SyncSnapshot {
@@ -459,6 +461,7 @@ fn handle_disconnected_command(
         | BackendCommand::DeleteMessage { .. }
         | BackendCommand::MarkRead { .. }
         | BackendCommand::SendTyping { .. }
+        | BackendCommand::UpdateProfile { .. }
         | BackendCommand::Reconnect { .. } => {}
     }
 }
@@ -529,6 +532,23 @@ fn command_to_frame(
                 None
             }
         }
+        BackendCommand::UpdateProfile {
+            display_name,
+            status_text,
+            about_me,
+            avatar_color,
+            banner_color,
+            avatar_image,
+            banner_image,
+        } => Some(ClientFrame::UpdateProfile {
+            display_name: Some(display_name),
+            status_text: Some(status_text),
+            about_me: Some(about_me),
+            avatar_color: Some(to_wire_rgb(avatar_color)),
+            banner_color: Some(to_wire_rgb(banner_color)),
+            avatar_image: Some(avatar_image),
+            banner_image: Some(banner_image),
+        }),
         BackendCommand::Reconnect { .. } => None,
     }
 }
@@ -668,6 +688,10 @@ fn from_wire_rgb(c: WireRgb) -> Rgb {
     Rgb(c.0, c.1, c.2)
 }
 
+fn to_wire_rgb(c: Rgb) -> WireRgb {
+    WireRgb(c.0, c.1, c.2)
+}
+
 fn from_wire_delivery(d: WireMessageDelivery) -> MessageDelivery {
     match d {
         WireMessageDelivery::Sending => MessageDelivery::Sending,
@@ -687,6 +711,8 @@ fn from_wire_user(u: WireUser) -> User {
         member_since: u.member_since,
         avatar_color: from_wire_rgb(u.avatar_color),
         banner_color: from_wire_rgb(u.banner_color),
+        avatar_image: u.avatar_image,
+        banner_image: u.banner_image,
     }
 }
 

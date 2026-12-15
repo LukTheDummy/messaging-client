@@ -2,7 +2,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Ui,
 
 use crate::models::ConnectionState;
 use crate::state::{ActiveModal, AppState};
-use crate::ui::{theme, widgets};
+use crate::ui::{media, theme, widgets};
 
 /// Far-left 72px Discord navigation rail (`#1E1F22`).
 ///
@@ -62,6 +62,7 @@ pub fn render_rail(ui: &mut Ui, state: &mut AppState) {
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::click());
             let hovered = resp.hovered();
 
+            let ctx = ui.ctx().clone();
             {
                 let painter = ui.painter();
                 widgets::paint_rail_pill(
@@ -74,14 +75,34 @@ pub fn render_rail(ui: &mut Ui, state: &mut AppState) {
 
                 // Discord's signature circle -> rounded-square morph on hover/selection.
                 let radius = if is_selected || hovered { 16 } else { 24 };
-                painter.rect_filled(rect, CornerRadius::same(radius), conv.peer.avatar_color.to_color32());
-                painter.text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    conv.peer.initials(),
-                    FontId::proportional(16.0),
-                    Color32::WHITE,
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::same(radius),
+                    conv.peer.avatar_color.to_color32(),
                 );
+                if let Some(tex) = conv
+                    .peer
+                    .avatar_image
+                    .as_deref()
+                    .and_then(|uri| media::get_raw_image_texture(&ctx, uri))
+                {
+                    let uv = media::cover_uv(tex.size_vec2(), rect.size());
+                    let shape = egui::epaint::RectShape::filled(
+                        rect,
+                        CornerRadius::same(radius),
+                        Color32::WHITE,
+                    )
+                    .with_texture(tex.id(), uv);
+                    painter.add(shape);
+                } else {
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        conv.peer.initials(),
+                        FontId::proportional(16.0),
+                        Color32::WHITE,
+                    );
+                }
 
                 if conv.unread_count > 0 {
                     widgets::paint_unread_badge(

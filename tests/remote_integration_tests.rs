@@ -211,3 +211,109 @@ fn offline_peer_receives_messages_on_connect() {
         "Welcome when you join!"
     );
 }
+
+fn synthetic_png_bytes(w: u32, h: u32) -> Vec<u8> {
+    use image::codecs::png::PngEncoder;
+    use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+
+    let mut img = RgbaImage::new(w, h);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = Rgba([((x * 5) % 255) as u8, ((y * 9) % 255) as u8, 240, 255]);
+    }
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(img.as_raw(), w, h, ExtendedColorType::Rgba8)
+        .unwrap();
+    bytes
+}
+
+#[test]
+fn profile_customization_persists_across_remote_sync_and_reconnect() {
+    use messaging_client::models::{ProfileImageTarget, Rgb};
+
+    let db_file = NamedTempFile::new().unwrap();
+    let mut settings = ServerSettings::in_memory_for_tests();
+    settings.db_path = db_file.path().to_str().unwrap().to_string();
+
+    let ws_url = spawn_server_on_thread(settings);
+
+    let mut alice = AppState::new(remote_config(&ws_url, "alice", "Alice"));
+    let mut bob = AppState::new(remote_config(&ws_url, "bob", "Bob"));
+
+    wait_until("both clients connected", &mut [&mut alice, &mut bob], |s| {
+        matches!(s[0].connection, ConnectionState::Connected { .. })
+            && matches!(s[1].connection, ConnectionState::Connected { .. })
+    });
+
+    alice.open_edit_profile_modal();
+    alice.profile_draft.display_name = "Alice Nova".to_string();
+    alice.profile_draft.status_text = "Customizing profile".to_string();
+    alice.profile_draft.about_me = "Rust & Discord UI builder".to_string();
+    alice.profile_draft.avatar_color = Rgb(235, 69, 158);
+    alice.profile_draft.banner_color = Rgb(35, 118, 69);
+    alice.apply_profile_image_bytes(ProfileImageTarget::Avatar, &synthetic_png_bytes(200, 200));
+    alice.apply_profile_image_bytes(ProfileImageTarget::Banner, &synthetic_png_bytes(600, 240));
+    let expected_avatar = alice.profile_draft.avatar_image.clone().unwrap();
+    let expected_banner = alice.profile_draft.banner_image.clone().unwrap();
+
+    alice.save_profile_draft();
+
+    // Start a DM with Bob and send a message so Bob also loads Alice's peer profile.
+    alice.start_new_dm("@bob".to_string(), Some("Bob".to_string()));
+    wait_until("alice DM created", &mut [&mut alice, &mut bob], |s| {
+        s[0].conversations.len() == 1
+    });
+    alice.set_current_draft("Check out my updated profile!".to_string());
+    alice.submit_composer();
+
+    wait_until(
+        "bob receives message with alice's customized peer profile",
+        &mut [&mut alice, &mut bob],
+        |s| {
+            s[1].conversations.len() == 1
+                && s[1].conversations[0].messages.len() == 1
+                && s[1].conversations[0].peer.display_name == "Alice Nova"
+        },
+    );
+
+    let bob_view_of_alice = &bob.conversations[0].peer;
+    assert_eq!(bob_view_of_alice.about_me, "Rust & Discord UI builder");
+    assert_eq!(
+        bob_view_of_alice.status_text.as_deref(),
+        Some("Customizing profile")
+    );
+    assert_eq!(bob_view_of_alice.avatar_color, Rgb(235, 69, 158));
+    assert_eq!(bob_view_of_alice.banner_color, Rgb(35, 118, 69));
+    assert_eq!(
+        bob_view_of_alice.avatar_image.as_deref(),
+        Some(expected_avatar.as_str())
+    );
+    assert_eq!(
+        bob_view_of_alice.banner_image.as_deref(),
+        Some(expected_banner.as_str())
+    );
+
+    // Reconnect Alice (without overriding display_name) and verify SQLite persisted every customized field.
+    drop(alice);
+    let mut alice2 = AppState::new(remote_config(&ws_url, "alice", ""));
+    wait_until("alice2 reconnects with persisted profile", &mut [&mut alice2], |s| {
+        matches!(s[0].connection, ConnectionState::Connected { .. })
+            && s[0].current_user.display_name == "Alice Nova"
+    });
+    assert_eq!(alice2.current_user.about_me, "Rust & Discord UI builder");
+    assert_eq!(
+        alice2.current_user.status_text.as_deref(),
+        Some("Customizing profile")
+    );
+    assert_eq!(alice2.current_user.avatar_color, Rgb(235, 69, 158));
+    assert_eq!(alice2.current_user.banner_color, Rgb(35, 118, 69));
+    assert_eq!(
+        alice2.current_user.avatar_image.as_deref(),
+        Some(expected_avatar.as_str())
+    );
+    assert_eq!(
+        alice2.current_user.banner_image.as_deref(),
+        Some(expected_banner.as_str())
+    );
+}
+

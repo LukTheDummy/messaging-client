@@ -39,6 +39,15 @@ pub enum BackendCommand {
     SendTyping {
         conversation_id: ConversationId,
     },
+    UpdateProfile {
+        display_name: String,
+        status_text: Option<String>,
+        about_me: String,
+        avatar_color: crate::models::Rgb,
+        banner_color: crate::models::Rgb,
+        avatar_image: Option<String>,
+        banner_image: Option<String>,
+    },
     Reconnect {
         config: ServerConfig,
     },

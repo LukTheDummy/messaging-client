@@ -16,31 +16,38 @@ pub fn render_profile_panel(ui: &mut Ui, state: &mut AppState) {
         .id_salt("profile_panel_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // 1. Colored profile banner (96px tall) + overlapping circular avatar with dark cutout ring.
+            // 1. Colored/photo profile banner (96px tall) + overlapping circular avatar with dark cutout ring.
             let banner_width = ui.available_width();
             let (banner_rect, _) =
                 ui.allocate_exact_size(Vec2::new(banner_width, 96.0), Sense::hover());
+            let ctx = ui.ctx().clone();
             let painter = ui.painter();
-            painter.rect_filled(banner_rect, CornerRadius::ZERO, peer.banner_color.to_color32());
+            widgets::paint_banner(
+                &ctx,
+                painter,
+                banner_rect,
+                CornerRadius::ZERO,
+                peer.banner_color.to_color32(),
+                peer.banner_image.as_deref(),
+            );
 
             let avatar_radius = 38.0;
             let avatar_center = Pos2::new(banner_rect.left() + 56.0, banner_rect.bottom());
+            let avatar_rect = egui::Rect::from_center_size(
+                avatar_center,
+                Vec2::splat(avatar_radius * 2.0),
+            );
 
             // Thick cutout border around avatar matching #232428 background.
             painter.circle_filled(avatar_center, avatar_radius + 6.0, theme::BG_USER_PANEL);
-            painter.circle_filled(avatar_center, avatar_radius, peer.avatar_color.to_color32());
-            painter.text(
-                avatar_center,
-                egui::Align2::CENTER_CENTER,
-                peer.initials(),
-                egui::FontId::proportional(28.0),
-                egui::Color32::WHITE,
-            );
-            widgets::paint_presence_dot(
+            widgets::paint_avatar_in_rect(
+                &ctx,
                 painter,
-                Pos2::new(avatar_center.x + 26.0, avatar_center.y + 26.0),
-                9.0,
-                peer.presence,
+                avatar_rect,
+                &peer.initials(),
+                peer.avatar_color.to_color32(),
+                peer.avatar_image.as_deref(),
+                Some(peer.presence),
                 theme::BG_USER_PANEL,
             );
 

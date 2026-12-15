@@ -14,6 +14,7 @@ enum MessageAction {
     Reply(ConversationId, Message),
     Edit(ConversationId, Message),
     Delete(ConversationId, MessageId),
+    EditOwnProfile,
 }
 
 /// Center Discord chat view (`#313338`): header bar, message feed, typing indicator, and composer.
@@ -77,6 +78,7 @@ pub fn render_chat(ui: &mut Ui, state: &mut AppState) {
             MessageAction::Reply(cid, msg) => state.start_reply(cid, &msg),
             MessageAction::Edit(cid, msg) => state.start_edit(cid, &msg),
             MessageAction::Delete(cid, mid) => state.delete_message(cid, mid),
+            MessageAction::EditOwnProfile => state.open_edit_profile_modal(),
         }
     }
 
@@ -103,6 +105,7 @@ fn render_chat_header(ui: &mut Ui, state: &mut AppState) {
                         24.0,
                         &conv.peer.initials(),
                         conv.peer.avatar_color.to_color32(),
+                        conv.peer.avatar_image.as_deref(),
                         Some(conv.peer.presence),
                         theme::BG_CHAT,
                     );
@@ -340,21 +343,34 @@ fn render_empty_state(ui: &mut Ui, state: &mut AppState) {
 }
 
 fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageAction> {
-    let conv = state.active_conversation()?.clone();
+    render_message_feed_inner(ui, state).0
+}
+
+fn render_message_feed_inner(
+    ui: &mut Ui,
+    state: &mut AppState,
+) -> (Option<MessageAction>, f32, egui::Rect, Option<egui::Rect>) {
+    let Some(conv) = state.active_conversation().cloned() else {
+        return (None, 0.0, egui::Rect::NOTHING, None);
+    };
     let current_user = state.current_user.clone();
     let highlighted_id = state.highlighted_message.clone();
-    let scroll_target_id = state.scroll_to_message.take();
-    let scroll_to_bottom = state.scroll_to_bottom;
+    let scroll_target_id = state.scroll_to_message.clone();
+    let jumping_to_message = scroll_target_id.is_some();
+    let scroll_to_bottom = state.scroll_to_bottom && !jumping_to_message;
     state.scroll_to_bottom = false;
 
     let mut pending_action: Option<MessageAction> = None;
+    let mut found_scroll_target = false;
+    let mut highlighted_rect: Option<egui::Rect> = None;
 
     let scroll = ScrollArea::vertical()
         .id_salt(("chat_feed", &conv.id.0))
         .auto_shrink([false, false])
-        .stick_to_bottom(true);
+        .animated(false)
+        .stick_to_bottom(!jumping_to_message);
 
-    scroll.show(ui, |ui| {
+    let scroll_out = scroll.show(ui, |ui| {
         ui.add_space(20.0);
 
         // Discord-style "beginning of DM history" hero block.
@@ -366,6 +382,7 @@ fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageActio
                     72.0,
                     &conv.peer.initials(),
                     conv.peer.avatar_color.to_color32(),
+                    conv.peer.avatar_image.as_deref(),
                     None,
                     theme::BG_CHAT,
                 );
@@ -513,14 +530,23 @@ fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageActio
                                 );
                             }
                         } else {
-                            widgets::draw_avatar(
+                            let avatar_resp = widgets::draw_avatar(
                                 ui,
                                 40.0,
                                 &author.initials(),
                                 author.avatar_color.to_color32(),
+                                author.avatar_image.as_deref(),
                                 None,
                                 row_bg,
                             );
+                            if is_mine
+                                && avatar_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Click to customize profile")
+                                    .clicked()
+                            {
+                                pending_action = Some(MessageAction::EditOwnProfile);
+                            }
                         }
 
                         ui.vertical(|ui| {
@@ -533,12 +559,21 @@ fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageActio
                                     } else {
                                         theme::TEXT_PRIMARY
                                     };
-                                    ui.label(
-                                        RichText::new(&author.display_name)
-                                            .color(name_color)
-                                            .strong()
-                                            .size(15.0),
-                                    );
+                                    let name_text = RichText::new(&author.display_name)
+                                        .color(name_color)
+                                        .strong()
+                                        .size(15.0);
+                                    if is_mine {
+                                        let name_resp = ui
+                                            .add(egui::Label::new(name_text).sense(Sense::click()))
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("Click to customize profile");
+                                        if name_resp.clicked() {
+                                            pending_action = Some(MessageAction::EditOwnProfile);
+                                        }
+                                    } else {
+                                        ui.label(name_text);
+                                    }
                                     ui.label(
                                         RichText::new(format_discord_timestamp(msg.created_at))
                                             .color(theme::TEXT_MUTED)
@@ -640,6 +675,7 @@ fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageActio
                 .response;
 
             if is_highlighted {
+                highlighted_rect = Some(row_resp.rect);
                 let bar = egui::Rect::from_min_max(
                     row_resp.rect.min,
                     Pos2::new(row_resp.rect.left() + 3.0, row_resp.rect.bottom()),
@@ -649,6 +685,7 @@ fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageActio
             }
 
             if scroll_target_id.as_ref() == Some(&msg.id) {
+                found_scroll_target = true;
                 row_resp.scroll_to_me(Some(Align::Center));
             }
 
@@ -664,7 +701,22 @@ fn render_message_feed(ui: &mut Ui, state: &mut AppState) -> Option<MessageActio
         }
     });
 
-    pending_action
+    if jumping_to_message {
+        if found_scroll_target && state.scroll_to_message_passes > 1 {
+            state.scroll_to_message_passes -= 1;
+            ui.ctx().request_repaint();
+        } else {
+            state.scroll_to_message = None;
+            state.scroll_to_message_passes = 0;
+        }
+    }
+
+    (
+        pending_action,
+        scroll_out.state.offset.y,
+        scroll_out.inner_rect,
+        highlighted_rect,
+    )
 }
 
 fn render_message_actions(
@@ -1040,5 +1092,228 @@ fn format_discord_timestamp(ts: DateTime<Utc>) -> String {
         format!("Yesterday at {}", time_str)
     } else {
         format!("{} {}", local.format("%m/%d/%Y"), time_str)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+
+    use crate::backend::{BackendCommand, BackendEvent, MessagingBackend};
+    use crate::models::{DirectConversation, Presence, Rgb, ServerConfig, User, UserId};
+
+    struct TestBackend {
+        events: Vec<BackendEvent>,
+        me_id: UserId,
+    }
+
+    impl MessagingBackend for TestBackend {
+        fn send_command(&mut self, cmd: BackendCommand) {
+            if let BackendCommand::SendMessage {
+                conversation_id,
+                local_id,
+                content,
+                reply_to,
+            } = cmd
+            {
+                self.events.push(BackendEvent::MessageSent {
+                    conversation_id: conversation_id.clone(),
+                    local_id,
+                    message: Message {
+                        id: MessageId::random(),
+                        conversation_id,
+                        sender_id: self.me_id.clone(),
+                        content,
+                        created_at: Utc::now(),
+                        edited_at: None,
+                        reply_to,
+                        attachments: Vec::new(),
+                        delivery: MessageDelivery::Sent,
+                    },
+                });
+            }
+        }
+
+        fn poll_events(&mut self) -> Vec<BackendEvent> {
+            std::mem::take(&mut self.events)
+        }
+    }
+
+    fn make_user(id: &str, name: &str, handle: &str) -> User {
+        User {
+            id: UserId::new(id),
+            display_name: name.to_string(),
+            handle: handle.to_string(),
+            presence: Presence::Online,
+            status_text: None,
+            about_me: String::new(),
+            member_since: "Dec 2026".to_string(),
+            avatar_color: Rgb(88, 101, 242),
+            banner_color: Rgb(64, 78, 237),
+            avatar_image: None,
+            banner_image: None,
+        }
+    }
+
+    fn make_messages(conv_id: &ConversationId, prefix: &str, me: &UserId, peer: &UserId, count: usize) -> Vec<Message> {
+        let base = Utc::now() - ChronoDuration::hours(10);
+        (0..count)
+            .map(|i| Message {
+                id: MessageId::new(format!("{prefix}_msg_{i}")),
+                conversation_id: conv_id.clone(),
+                sender_id: if i % 2 == 0 { peer.id().clone() } else { me.id().clone() },
+                content: format!("{prefix} test message number {i} with enough text to occupy normal chat row height"),
+                created_at: base + ChronoDuration::minutes((i as i64) * 6),
+                edited_at: None,
+                reply_to: None,
+                attachments: Vec::new(),
+                delivery: MessageDelivery::Sent,
+            })
+            .collect()
+    }
+
+    trait UserIdClone {
+        fn id(&self) -> &UserId;
+    }
+
+    impl UserIdClone for UserId {
+        fn id(&self) -> &UserId {
+            self
+        }
+    }
+
+    fn setup_test_state() -> (AppState, ConversationId, ConversationId) {
+        let me = make_user("me", "You", "you");
+        let peer1 = make_user("peer1", "Maya Lin", "mayalin");
+        let peer2 = make_user("peer2", "Devon Park", "devonp");
+
+        let conv1_id = ConversationId::new("conv_1");
+        let conv2_id = ConversationId::new("conv_2");
+
+        let conv1 = DirectConversation {
+            id: conv1_id.clone(),
+            peer: peer1.clone(),
+            messages: make_messages(&conv1_id, "c1", &me.id, &peer1.id, 30),
+            unread_count: 0,
+            peer_typing: false,
+            pinned: true,
+            note: String::new(),
+        };
+        let conv2 = DirectConversation {
+            id: conv2_id.clone(),
+            peer: peer2.clone(),
+            messages: make_messages(&conv2_id, "c2", &me.id, &peer2.id, 30),
+            unread_count: 0,
+            peer_typing: false,
+            pinned: false,
+            note: String::new(),
+        };
+
+        let backend = TestBackend {
+            me_id: me.id.clone(),
+            events: vec![BackendEvent::SyncSnapshot {
+                current_user: me,
+                conversations: vec![conv1, conv2],
+            }],
+        };
+
+        let state = AppState::with_backend(ServerConfig::default(), Box::new(backend));
+        (state, conv1_id, conv2_id)
+    }
+
+    fn step_frames(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        frames: usize,
+    ) -> (f32, egui::Rect, Option<egui::Rect>) {
+        let mut last = (0.0, egui::Rect::NOTHING, None);
+        for frame_idx in 0..frames {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(900.0, 600.0),
+                )),
+                time: Some(frame_idx as f64 * 0.016),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (_, offset_y, viewport_rect, highlighted_rect) =
+                        render_message_feed_inner(ui, state);
+                    last = (offset_y, viewport_rect, highlighted_rect);
+                });
+            });
+        }
+        last
+    }
+
+    #[test]
+    fn jump_to_message_scrolls_and_stays_at_target() {
+        let ctx = egui::Context::default();
+        let (mut state, conv1_id, conv2_id) = setup_test_state();
+
+        // 1. Initial render with 30 messages starts scrolled to the bottom.
+        let (bottom_offset, viewport, _) = step_frames(&ctx, &mut state, 4);
+        assert!(
+            bottom_offset > 400.0,
+            "expected initial feed to start scrolled to bottom, got offset_y={bottom_offset}"
+        );
+
+        // 2. Jump to first message (top) and verify offset moves near top and stays there after 4 frames.
+        state.jump_to_message(conv1_id.clone(), MessageId::new("c1_msg_0"));
+        let (top_offset, _, top_highlight) = step_frames(&ctx, &mut state, 4);
+        assert!(
+            top_offset < 150.0,
+            "expected jump to msg_0 to scroll near top, got offset_y={top_offset}"
+        );
+        let top_rect = top_highlight.expect("msg_0 should be highlighted");
+        assert!(
+            top_rect.max.y >= viewport.min.y && top_rect.min.y <= viewport.max.y,
+            "msg_0 ({top_rect:?}) should be visible inside viewport ({viewport:?})"
+        );
+        assert!(
+            state.scroll_to_message.is_none(),
+            "scroll_to_message should clear after settling"
+        );
+
+        // 3. Jump to a middle message (msg_14) and verify it is centered in the viewport and stays there.
+        state.jump_to_message(conv1_id.clone(), MessageId::new("c1_msg_14"));
+        let (mid_offset, mid_viewport, mid_highlight) = step_frames(&ctx, &mut state, 4);
+        assert!(
+            mid_offset > top_offset + 100.0 && mid_offset < bottom_offset - 50.0,
+            "expected middle jump offset ({mid_offset}) strictly between top ({top_offset}) and bottom ({bottom_offset})"
+        );
+        let mid_rect = mid_highlight.expect("msg_14 should be highlighted");
+        assert!(
+            (mid_rect.center().y - mid_viewport.center().y).abs() < 60.0,
+            "expected msg_14 ({:?}) to be centered in viewport ({:?})",
+            mid_rect.center().y,
+            mid_viewport.center().y
+        );
+
+        // 4. Jump to a message in another DM (conv2 msg_0) and verify cross-DM switch + scroll to top.
+        state.jump_to_message(conv2_id.clone(), MessageId::new("c2_msg_0"));
+        let (other_offset, other_viewport, other_highlight) = step_frames(&ctx, &mut state, 4);
+        assert_eq!(state.active_conversation_id.as_ref(), Some(&conv2_id));
+        assert!(
+            other_offset < 150.0,
+            "expected cross-DM jump to c2_msg_0 near top, got offset_y={other_offset}"
+        );
+        let other_rect = other_highlight.expect("c2_msg_0 should be highlighted");
+        assert!(
+            other_rect.max.y >= other_viewport.min.y && other_rect.min.y <= other_viewport.max.y,
+            "c2_msg_0 ({other_rect:?}) should be visible in viewport ({other_viewport:?})"
+        );
+
+        // 5. Sending a new message after jumping scrolls back to the bottom.
+        state.set_current_draft("Back to the bottom!".to_string());
+        state.submit_composer();
+        state.poll_backend();
+        let (after_send_offset, _, _) = step_frames(&ctx, &mut state, 3);
+        assert!(
+            after_send_offset > 400.0,
+            "expected sending a message to scroll back to bottom, got offset_y={after_send_offset}"
+        );
     }
 }

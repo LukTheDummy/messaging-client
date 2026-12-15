@@ -1,4 +1,5 @@
 pub mod chat;
+pub mod media;
 pub mod modals;
 pub mod profile_panel;
 pub mod rail;
@@ -50,15 +51,16 @@ impl eframe::App for DiscordClientApp {
             }
         }
 
-        // Poll asynchronous events from the active MessagingBackend.
+        // Poll asynchronous events from the active MessagingBackend and file picker.
         self.state.poll_backend();
+        let picking_file = self.state.poll_profile_file_picker();
 
-        // Keep animating smoothly while mock typing/reply timers or animations are active.
+        // Keep animating smoothly while mock typing/reply timers or file dialogs are active.
         let active_typing = self
             .state
             .active_conversation()
             .is_some_and(|c| c.peer_typing);
-        if self.state.has_pending_backend_activity() || active_typing {
+        if self.state.has_pending_backend_activity() || active_typing || picking_file {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 

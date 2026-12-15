@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_HANDLE_LEN: usize = 32;
 pub const MAX_MESSAGE_LEN: usize = 4000;
+pub const MAX_BIO_LEN: usize = 190;
+pub const MAX_PROFILE_IMAGE_LEN: usize = 512 * 1024;
 
 fn default_true() -> bool {
     true
@@ -68,6 +70,10 @@ pub struct WireUser {
     pub member_since: String,
     pub avatar_color: WireRgb,
     pub banner_color: WireRgb,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_image: Option<String>,
 }
 
 /// Type of media or file attached to a wire message.
@@ -177,6 +183,22 @@ pub enum ClientFrame {
         status_text: Option<Option<String>>,
         #[serde(default)]
         about_me: Option<String>,
+        #[serde(default)]
+        avatar_color: Option<WireRgb>,
+        #[serde(default)]
+        banner_color: Option<WireRgb>,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        avatar_image: Option<Option<String>>,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        banner_image: Option<Option<String>>,
     },
     UpdateConversationMeta {
         conversation_id: String,
@@ -328,6 +350,8 @@ mod tests {
             member_since: "Dec 2026".to_string(),
             avatar_color: WireRgb(88, 101, 242),
             banner_color: WireRgb(64, 78, 237),
+            avatar_image: None,
+            banner_image: None,
         }
     }
 
@@ -442,11 +466,19 @@ mod tests {
                 display_name: Some("Alice W.".to_string()),
                 status_text: Some(None),
                 about_me: Some("Rustacean".to_string()),
+                avatar_color: Some(WireRgb(10, 20, 30)),
+                banner_color: Some(WireRgb(40, 50, 60)),
+                avatar_image: Some(Some("data:image/png;base64,AAAA".to_string())),
+                banner_image: Some(None),
             },
             ClientFrame::UpdateProfile {
                 display_name: None,
                 status_text: None,
                 about_me: None,
+                avatar_color: None,
+                banner_color: None,
+                avatar_image: None,
+                banner_image: None,
             },
             ClientFrame::UpdateConversationMeta {
                 conversation_id: "conv_1".to_string(),

@@ -1,7 +1,7 @@
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
 use crate::models::Presence;
-use crate::ui::theme;
+use crate::ui::{media, theme};
 
 /// Map a user [`Presence`] to its Discord status color.
 pub fn presence_color(presence: Presence) -> Color32 {
@@ -49,22 +49,28 @@ pub fn paint_presence_dot(
     }
 }
 
-/// Draw a circular avatar with uppercase initials and an optional Discord presence dot.
-pub fn draw_avatar(
-    ui: &mut Ui,
-    size: f32,
+/// Paint a circular avatar (custom photo or uppercase initials fallback) with an optional presence dot.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_avatar_in_rect(
+    ctx: &egui::Context,
+    painter: &Painter,
+    rect: Rect,
     initials: &str,
     bg_color: Color32,
+    avatar_image: Option<&str>,
     presence: Option<Presence>,
     cutout_bg: Color32,
-) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let center = rect.center();
-        let radius = size * 0.5;
+) {
+    let center = rect.center();
+    let size = rect.width().min(rect.height());
+    let radius = size * 0.5;
 
-        painter.circle_filled(center, radius, bg_color);
+    painter.circle_filled(center, radius, bg_color);
+
+    if let Some(tex) = avatar_image.and_then(|uri| media::get_avatar_texture(ctx, uri)) {
+        let uv = media::cover_uv(tex.size_vec2(), rect.size());
+        painter.image(tex.id(), rect, uv, Color32::WHITE);
+    } else {
         painter.text(
             center,
             Align2::CENTER_CENTER,
@@ -72,14 +78,57 @@ pub fn draw_avatar(
             FontId::proportional((size * 0.40).max(11.0)),
             Color32::WHITE,
         );
+    }
 
-        if let Some(p) = presence {
-            let dot_r = (size * 0.165).clamp(4.0, 9.5);
-            let dot_center = Pos2::new(rect.right() - dot_r * 0.85, rect.bottom() - dot_r * 0.85);
-            paint_presence_dot(painter, dot_center, dot_r, p, cutout_bg);
-        }
+    if let Some(p) = presence {
+        let dot_r = (size * 0.165).clamp(4.0, 9.5);
+        let dot_center = Pos2::new(rect.right() - dot_r * 0.85, rect.bottom() - dot_r * 0.85);
+        paint_presence_dot(painter, dot_center, dot_r, p, cutout_bg);
+    }
+}
+
+/// Draw a circular avatar widget with custom photo or uppercase initials and an optional Discord presence dot.
+pub fn draw_avatar(
+    ui: &mut Ui,
+    size: f32,
+    initials: &str,
+    bg_color: Color32,
+    avatar_image: Option<&str>,
+    presence: Option<Presence>,
+    cutout_bg: Color32,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    if ui.is_rect_visible(rect) {
+        paint_avatar_in_rect(
+            ui.ctx(),
+            ui.painter(),
+            rect,
+            initials,
+            bg_color,
+            avatar_image,
+            presence,
+            cutout_bg,
+        );
     }
     response
+}
+
+/// Paint a Discord profile banner (cover-fit custom banner image or solid banner color).
+pub fn paint_banner(
+    ctx: &egui::Context,
+    painter: &Painter,
+    rect: Rect,
+    corner_radius: CornerRadius,
+    banner_color: Color32,
+    banner_image: Option<&str>,
+) {
+    painter.rect_filled(rect, corner_radius, banner_color);
+    if let Some(tex) = banner_image.and_then(|uri| media::get_raw_image_texture(ctx, uri)) {
+        let uv = media::cover_uv(tex.size_vec2(), rect.size());
+        let shape = egui::epaint::RectShape::filled(rect, corner_radius, Color32::WHITE)
+            .with_texture(tex.id(), uv);
+        painter.add(shape);
+    }
 }
 
 /// Paint a Discord red unread count pill badge at the given center point.

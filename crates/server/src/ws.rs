@@ -586,17 +586,27 @@ async fn handle_client_frame(
             display_name,
             status_text,
             about_me,
+            avatar_color,
+            banner_color,
+            avatar_image,
+            banner_image,
         } => {
             let db = ctx.db.clone();
             let uid = user_id.to_string();
             let max_history = ctx.settings.max_history;
             let res = tokio::task::spawn_blocking(move || {
                 let status_ref = status_text.as_ref().map(|opt| opt.as_deref());
+                let avatar_img_ref = avatar_image.as_ref().map(|opt| opt.as_deref());
+                let banner_img_ref = banner_image.as_ref().map(|opt| opt.as_deref());
                 let updated = db.update_profile(
                     &uid,
                     display_name.as_deref(),
                     status_ref,
                     about_me.as_deref(),
+                    avatar_color,
+                    banner_color,
+                    avatar_img_ref,
+                    banner_img_ref,
                 )?;
                 let convs = db.load_user_conversations(&uid, max_history)?;
                 Ok::<_, DbError>((updated, convs))

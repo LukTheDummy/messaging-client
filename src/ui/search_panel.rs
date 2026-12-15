@@ -448,6 +448,7 @@ fn render_result_card(
                     24.0,
                     &hit.author_initials,
                     hit.author_color.to_color32(),
+                    hit.author_avatar_image.as_deref(),
                     None,
                     theme::BG_CHAT,
                 );

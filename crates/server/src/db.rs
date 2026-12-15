@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use messaging_protocol::{
     normalize_handle, WireAttachment, WireAttachmentKind, WireConversation, WireMessage,
-    WireMessageDelivery, WirePresence, WireRgb, WireUser, MAX_MESSAGE_LEN,
+    WireMessageDelivery, WirePresence, WireRgb, WireUser, MAX_BIO_LEN, MAX_MESSAGE_LEN,
+    MAX_PROFILE_IMAGE_LEN,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -91,6 +92,24 @@ fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn validate_profile_image_opt(opt: Option<&str>) -> Result<Option<String>, DbError> {
+    let Some(trimmed) = opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !trimmed.starts_with("data:image/") {
+        return Err(DbError::BadRequest(
+            "Profile image must be a valid data:image/* URI".to_string(),
+        ));
+    }
+    if trimmed.len() > MAX_PROFILE_IMAGE_LEN {
+        return Err(DbError::BadRequest(format!(
+            "Profile image exceeds maximum encoded size of {} bytes",
+            MAX_PROFILE_IMAGE_LEN
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
@@ -137,6 +156,8 @@ impl Database {
                 banner_r INTEGER NOT NULL,
                 banner_g INTEGER NOT NULL,
                 banner_b INTEGER NOT NULL,
+                avatar_image TEXT,
+                banner_image TEXT,
                 created_at TEXT NOT NULL
             );
 
@@ -204,6 +225,28 @@ impl Database {
             )?;
         }
 
+        let mut user_stmt = conn.prepare("PRAGMA table_info(users)")?;
+        let mut user_rows = user_stmt.query([])?;
+        let mut has_avatar_image = false;
+        let mut has_banner_image = false;
+        while let Some(row) = user_rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "avatar_image" {
+                has_avatar_image = true;
+            } else if name == "banner_image" {
+                has_banner_image = true;
+            }
+        }
+        drop(user_rows);
+        drop(user_stmt);
+
+        if !has_avatar_image {
+            conn.execute("ALTER TABLE users ADD COLUMN avatar_image TEXT", [])?;
+        }
+        if !has_banner_image {
+            conn.execute("ALTER TABLE users ADD COLUMN banner_image TEXT", [])?;
+        }
+
         Ok(())
     }
 
@@ -225,6 +268,8 @@ impl Database {
             member_since: row.get("member_since")?,
             avatar_color: WireRgb(ar, ag, ab),
             banner_color: WireRgb(br, bg, bb),
+            avatar_image: row.get("avatar_image")?,
+            banner_image: row.get("banner_image")?,
         })
     }
 
@@ -253,7 +298,8 @@ impl Database {
         let user = conn
             .query_row(
                 "SELECT id, handle, display_name, preferred_presence, status_text, about_me,
-                        member_since, avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b
+                        member_since, avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b,
+                        avatar_image, banner_image
                  FROM users WHERE id = ?1",
                 params![user_id],
                 Self::row_to_user,
@@ -269,7 +315,8 @@ impl Database {
         let row = conn
             .query_row(
                 "SELECT id, handle, display_name, password_hash, preferred_presence, status_text,
-                        about_me, member_since, avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b
+                        about_me, member_since, avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b,
+                        avatar_image, banner_image
                  FROM users WHERE handle = ?1",
                 params![handle],
                 |row| {
@@ -328,6 +375,8 @@ impl Database {
             member_since,
             avatar_color: avatar,
             banner_color: banner,
+            avatar_image: None,
+            banner_image: None,
         })
     }
 
@@ -403,6 +452,8 @@ impl Database {
             member_since,
             avatar_color: avatar,
             banner_color: banner,
+            avatar_image: None,
+            banner_image: None,
         })
     }
 
@@ -458,7 +509,7 @@ impl Database {
             .query_row(
                 "SELECT u.id, u.handle, u.display_name, u.preferred_presence, u.status_text,
                         u.about_me, u.member_since, u.avatar_r, u.avatar_g, u.avatar_b,
-                        u.banner_r, u.banner_g, u.banner_b
+                        u.banner_r, u.banner_g, u.banner_b, u.avatar_image, u.banner_image
                  FROM sessions s
                  JOIN users u ON u.id = s.user_id
                  WHERE s.token_hash = ?1",
@@ -483,7 +534,8 @@ impl Database {
         let mut stmt = if q_clean.is_some() {
             conn.prepare(
                 "SELECT id, handle, display_name, preferred_presence, status_text, about_me,
-                        member_since, avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b
+                        member_since, avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b,
+                        avatar_image, banner_image
                  FROM users
                  WHERE handle LIKE ?1 OR LOWER(display_name) LIKE ?1
                  ORDER BY handle ASC
@@ -492,7 +544,8 @@ impl Database {
         } else {
             conn.prepare(
                 "SELECT id, handle, display_name, preferred_presence, status_text, about_me,
-                        member_since, avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b
+                        member_since, avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b,
+                        avatar_image, banner_image
                  FROM users
                  ORDER BY handle ASC
                  LIMIT ?1",
@@ -609,12 +662,17 @@ impl Database {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_profile(
         &self,
         user_id: &str,
         display_name: Option<&str>,
         status_text: Option<Option<&str>>,
         about_me: Option<&str>,
+        avatar_color: Option<WireRgb>,
+        banner_color: Option<WireRgb>,
+        avatar_image: Option<Option<&str>>,
+        banner_image: Option<Option<&str>>,
     ) -> Result<WireUser, DbError> {
         let mut conn = self.conn.lock().expect("db mutex poisoned");
         let tx = conn.transaction()?;
@@ -632,12 +690,48 @@ impl Database {
                 .map(ToString::to_string);
         }
         if let Some(about) = about_me {
-            user.about_me = about.trim().to_string();
+            let trimmed = about.trim();
+            if trimmed.chars().count() > MAX_BIO_LEN {
+                return Err(DbError::BadRequest(format!(
+                    "Bio exceeds maximum length of {MAX_BIO_LEN} characters"
+                )));
+            }
+            user.about_me = trimmed.to_string();
+        }
+        if let Some(ac) = avatar_color {
+            user.avatar_color = ac;
+        }
+        if let Some(bc) = banner_color {
+            user.banner_color = bc;
+        }
+        if let Some(img_opt) = avatar_image {
+            user.avatar_image = validate_profile_image_opt(img_opt)?;
+        }
+        if let Some(img_opt) = banner_image {
+            user.banner_image = validate_profile_image_opt(img_opt)?;
         }
 
         tx.execute(
-            "UPDATE users SET display_name = ?1, status_text = ?2, about_me = ?3 WHERE id = ?4",
-            params![user.display_name, user.status_text, user.about_me, user.id],
+            "UPDATE users
+             SET display_name = ?1, status_text = ?2, about_me = ?3,
+                 avatar_r = ?4, avatar_g = ?5, avatar_b = ?6,
+                 banner_r = ?7, banner_g = ?8, banner_b = ?9,
+                 avatar_image = ?10, banner_image = ?11
+             WHERE id = ?12",
+            params![
+                user.display_name,
+                user.status_text,
+                user.about_me,
+                user.avatar_color.0,
+                user.avatar_color.1,
+                user.avatar_color.2,
+                user.banner_color.0,
+                user.banner_color.1,
+                user.banner_color.2,
+                user.avatar_image,
+                user.banner_image,
+                user.id
+            ],
         )?;
         tx.commit()?;
         Ok(user)
@@ -763,7 +857,8 @@ impl Database {
                         p.about_me AS peer_about_me,
                         p.member_since AS peer_member_since,
                         p.avatar_r, p.avatar_g, p.avatar_b,
-                        p.banner_r, p.banner_g, p.banner_b
+                        p.banner_r, p.banner_g, p.banner_b,
+                        p.avatar_image, p.banner_image
                  FROM conversations c
                  JOIN conversation_members cm
                    ON cm.conversation_id = c.id AND cm.user_id = ?2
@@ -791,6 +886,8 @@ impl Database {
                             row.get("banner_g")?,
                             row.get("banner_b")?,
                         ),
+                        avatar_image: row.get("avatar_image")?,
+                        banner_image: row.get("banner_image")?,
                     };
                     let unread_raw: i64 = row.get("unread_count")?;
                     let pinned_raw: i64 = row.get("pinned")?;

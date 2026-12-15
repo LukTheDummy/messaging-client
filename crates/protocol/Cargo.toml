@@ -1,0 +1,12 @@
+[package]
+name = "messaging-protocol"
+version = "0.1.0"
+edition = "2021"
+description = "Shared wire protocol and DTOs for the Relay 1:1 messaging client and server"
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1.0"

@@ -77,6 +77,7 @@ pub enum BackendEvent {
         error: String,
     },
     ConversationCreated(DirectConversation),
+    IncomingConversation(DirectConversation),
     PeerTyping {
         conversation_id: ConversationId,
         is_typing: bool,

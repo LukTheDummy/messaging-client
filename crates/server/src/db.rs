@@ -1,0 +1,1218 @@
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use messaging_protocol::{
+    normalize_handle, WireConversation, WireMessage, WireMessageDelivery, WirePresence, WireRgb,
+    WireUser, MAX_MESSAGE_LEN,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub enum DbError {
+    BadRequest(String),
+    Unauthorized(String),
+    Forbidden(String),
+    NotFound(String),
+    Conflict(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DbError::BadRequest(m)
+            | DbError::Unauthorized(m)
+            | DbError::Forbidden(m)
+            | DbError::NotFound(m)
+            | DbError::Conflict(m)
+            | DbError::Internal(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(err: rusqlite::Error) -> Self {
+        DbError::Internal(format!("Database error: {err}"))
+    }
+}
+
+const PALETTE: &[(WireRgb, WireRgb)] = &[
+    (WireRgb(88, 101, 242), WireRgb(64, 78, 237)),
+    (WireRgb(59, 165, 93), WireRgb(35, 118, 69)),
+    (WireRgb(235, 69, 158), WireRgb(168, 41, 110)),
+    (WireRgb(250, 166, 26), WireRgb(186, 117, 16)),
+    (WireRgb(0, 176, 244), WireRgb(16, 110, 158)),
+    (WireRgb(237, 66, 69), WireRgb(168, 39, 42)),
+    (WireRgb(26, 188, 156), WireRgb(17, 128, 106)),
+    (WireRgb(155, 89, 182), WireRgb(108, 52, 131)),
+];
+
+pub fn colors_for_handle(handle: &str) -> (WireRgb, WireRgb) {
+    let digest = Sha256::digest(handle.as_bytes());
+    let idx = (digest[0] as usize) % PALETTE.len();
+    PALETTE[idx]
+}
+
+fn presence_to_str(p: WirePresence) -> &'static str {
+    match p {
+        WirePresence::Online => "online",
+        WirePresence::Idle => "idle",
+        WirePresence::DoNotDisturb => "dnd",
+        WirePresence::Offline => "offline",
+    }
+}
+
+fn str_to_presence(s: &str) -> WirePresence {
+    match s {
+        "idle" => WirePresence::Idle,
+        "dnd" => WirePresence::DoNotDisturb,
+        "offline" => WirePresence::Offline,
+        _ => WirePresence::Online,
+    }
+}
+
+fn fmt_ts(ts: DateTime<Utc>) -> String {
+    ts.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+fn parse_ts(s: &str) -> Result<DateTime<Utc>, DbError> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| DbError::Internal(format!("Invalid timestamp in database '{s}': {e}")))
+}
+
+fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
+    opt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: &str) -> Result<Self, DbError> {
+        let conn = if path == ":memory:" {
+            Connection::open_in_memory()?
+        } else {
+            Connection::open(path)?
+        };
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        Self::open(":memory:")
+    }
+
+    fn init_schema(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                handle TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                password_hash TEXT,
+                preferred_presence TEXT NOT NULL DEFAULT 'online',
+                status_text TEXT,
+                about_me TEXT NOT NULL DEFAULT '',
+                member_since TEXT NOT NULL,
+                avatar_r INTEGER NOT NULL,
+                avatar_g INTEGER NOT NULL,
+                avatar_b INTEGER NOT NULL,
+                banner_r INTEGER NOT NULL,
+                banner_g INTEGER NOT NULL,
+                banner_b INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                user_a_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                user_b_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                UNIQUE(user_a_id, user_b_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS conversation_members (
+                conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (conversation_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                client_local_id TEXT,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                edited_at TEXT,
+                reply_to TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_conv_created
+                ON messages(conversation_id, created_at);
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_local_dedup
+                ON messages(conversation_id, sender_id, client_local_id)
+                WHERE client_local_id IS NOT NULL;
+            ",
+        )?;
+        Ok(())
+    }
+
+    fn row_to_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<WireUser> {
+        let pres: String = row.get("preferred_presence")?;
+        let ar: u8 = row.get("avatar_r")?;
+        let ag: u8 = row.get("avatar_g")?;
+        let ab: u8 = row.get("avatar_b")?;
+        let br: u8 = row.get("banner_r")?;
+        let bg: u8 = row.get("banner_g")?;
+        let bb: u8 = row.get("banner_b")?;
+        Ok(WireUser {
+            id: row.get("id")?,
+            display_name: row.get("display_name")?,
+            handle: row.get("handle")?,
+            presence: str_to_presence(&pres),
+            status_text: row.get("status_text")?,
+            about_me: row.get("about_me")?,
+            member_since: row.get("member_since")?,
+            avatar_color: WireRgb(ar, ag, ab),
+            banner_color: WireRgb(br, bg, bb),
+        })
+    }
+
+    fn row_to_message(row: &rusqlite::Row<'_>) -> Result<WireMessage, DbError> {
+        let created_raw: String = row.get("created_at")?;
+        let edited_raw: Option<String> = row.get("edited_at")?;
+        let created_at = parse_ts(&created_raw)?;
+        let edited_at = edited_raw.as_deref().map(parse_ts).transpose()?;
+        Ok(WireMessage {
+            id: row.get("id")?,
+            conversation_id: row.get("conversation_id")?,
+            sender_id: row.get("sender_id")?,
+            content: row.get("content")?,
+            created_at,
+            edited_at,
+            reply_to: row.get("reply_to")?,
+            delivery: WireMessageDelivery::Sent,
+        })
+    }
+
+    fn fetch_user_by_id_conn(conn: &Connection, user_id: &str) -> Result<Option<WireUser>, DbError> {
+        let user = conn
+            .query_row(
+                "SELECT id, handle, display_name, preferred_presence, status_text, about_me,
+                        member_since, avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b
+                 FROM users WHERE id = ?1",
+                params![user_id],
+                Self::row_to_user,
+            )
+            .optional()?;
+        Ok(user)
+    }
+
+    fn fetch_user_by_handle_conn(
+        conn: &Connection,
+        handle: &str,
+    ) -> Result<Option<(WireUser, Option<String>)>, DbError> {
+        let row = conn
+            .query_row(
+                "SELECT id, handle, display_name, password_hash, preferred_presence, status_text,
+                        about_me, member_since, avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b
+                 FROM users WHERE handle = ?1",
+                params![handle],
+                |row| {
+                    let user = Self::row_to_user(row)?;
+                    let pw_hash: Option<String> = row.get("password_hash")?;
+                    Ok((user, pw_hash))
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    fn insert_unclaimed_user_conn(
+        conn: &Connection,
+        handle: &str,
+        display_name: Option<&str>,
+        presence: WirePresence,
+    ) -> Result<WireUser, DbError> {
+        let now = Utc::now();
+        let id = Uuid::new_v4().to_string();
+        let disp = non_empty_trimmed(display_name).unwrap_or_else(|| handle.to_string());
+        let (avatar, banner) = colors_for_handle(handle);
+        let member_since = now.format("%b %Y").to_string();
+        let created_at = fmt_ts(now);
+        let pres_str = presence_to_str(presence);
+
+        conn.execute(
+            "INSERT INTO users (
+                id, handle, display_name, password_hash, preferred_presence,
+                status_text, about_me, member_since,
+                avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b, created_at
+             ) VALUES (?1, ?2, ?3, NULL, ?4, NULL, '', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                id,
+                handle,
+                disp,
+                pres_str,
+                member_since,
+                avatar.0,
+                avatar.1,
+                avatar.2,
+                banner.0,
+                banner.1,
+                banner.2,
+                created_at
+            ],
+        )?;
+
+        Ok(WireUser {
+            id,
+            display_name: disp,
+            handle: handle.to_string(),
+            presence,
+            status_text: None,
+            about_me: String::new(),
+            member_since,
+            avatar_color: avatar,
+            banner_color: banner,
+        })
+    }
+
+    pub fn register_user(
+        &self,
+        raw_handle: &str,
+        display_name: Option<&str>,
+        password_hash: &str,
+    ) -> Result<WireUser, DbError> {
+        let handle = normalize_handle(raw_handle).map_err(DbError::BadRequest)?;
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        if let Some((mut existing, existing_pw)) = Self::fetch_user_by_handle_conn(&tx, &handle)? {
+            if existing_pw.is_some() {
+                return Err(DbError::Conflict(format!(
+                    "Handle '@{handle}' is already registered"
+                )));
+            }
+            if let Some(dn) = non_empty_trimmed(display_name) {
+                tx.execute(
+                    "UPDATE users SET password_hash = ?1, display_name = ?2 WHERE id = ?3",
+                    params![password_hash, dn, existing.id],
+                )?;
+                existing.display_name = dn;
+            } else {
+                tx.execute(
+                    "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                    params![password_hash, existing.id],
+                )?;
+            }
+            tx.commit()?;
+            return Ok(existing);
+        }
+
+        let now = Utc::now();
+        let id = Uuid::new_v4().to_string();
+        let disp = non_empty_trimmed(display_name).unwrap_or_else(|| handle.clone());
+        let (avatar, banner) = colors_for_handle(&handle);
+        let member_since = now.format("%b %Y").to_string();
+        let created_at = fmt_ts(now);
+
+        tx.execute(
+            "INSERT INTO users (
+                id, handle, display_name, password_hash, preferred_presence,
+                status_text, about_me, member_since,
+                avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b, created_at
+             ) VALUES (?1, ?2, ?3, ?4, 'online', NULL, '', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                id,
+                handle,
+                disp,
+                password_hash,
+                member_since,
+                avatar.0,
+                avatar.1,
+                avatar.2,
+                banner.0,
+                banner.1,
+                banner.2,
+                created_at
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(WireUser {
+            id,
+            display_name: disp,
+            handle,
+            presence: WirePresence::Online,
+            status_text: None,
+            about_me: String::new(),
+            member_since,
+            avatar_color: avatar,
+            banner_color: banner,
+        })
+    }
+
+    pub fn verify_login(
+        &self,
+        raw_handle: &str,
+        password: &str,
+        verify_fn: fn(&str, &str) -> bool,
+    ) -> Result<WireUser, DbError> {
+        let handle = normalize_handle(raw_handle).map_err(DbError::BadRequest)?;
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let Some((user, pw_hash)) = Self::fetch_user_by_handle_conn(&conn, &handle)? else {
+            return Err(DbError::Unauthorized(
+                "Invalid handle or password".to_string(),
+            ));
+        };
+        let Some(stored_hash) = pw_hash else {
+            return Err(DbError::Unauthorized(
+                "Account is not password-registered yet; call POST /api/auth/register first"
+                    .to_string(),
+            ));
+        };
+        if !verify_fn(password, &stored_hash) {
+            return Err(DbError::Unauthorized(
+                "Invalid handle or password".to_string(),
+            ));
+        }
+        Ok(user)
+    }
+
+    pub fn create_session(&self, user_id: &str, token_hash: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO sessions (token_hash, user_id, created_at) VALUES (?1, ?2, ?3)",
+            params![token_hash, user_id, fmt_ts(Utc::now())],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_user_by_session_token(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<WireUser>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Self::find_user_by_session_token_conn(&conn, token_hash)
+    }
+
+    fn find_user_by_session_token_conn(
+        conn: &Connection,
+        token_hash: &str,
+    ) -> Result<Option<WireUser>, DbError> {
+        let user = conn
+            .query_row(
+                "SELECT u.id, u.handle, u.display_name, u.preferred_presence, u.status_text,
+                        u.about_me, u.member_since, u.avatar_r, u.avatar_g, u.avatar_b,
+                        u.banner_r, u.banner_g, u.banner_b
+                 FROM sessions s
+                 JOIN users u ON u.id = s.user_id
+                 WHERE s.token_hash = ?1",
+                params![token_hash],
+                Self::row_to_user,
+            )
+            .optional()?;
+        Ok(user)
+    }
+
+    pub fn find_user_by_handle(&self, raw_handle: &str) -> Result<Option<WireUser>, DbError> {
+        let handle = normalize_handle(raw_handle).map_err(DbError::BadRequest)?;
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(Self::fetch_user_by_handle_conn(&conn, &handle)?.map(|(u, _)| u))
+    }
+
+    pub fn list_users(&self, query: Option<&str>, limit: usize) -> Result<Vec<WireUser>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let capped = limit.clamp(1, 200) as i64;
+        let q_clean = query.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut stmt = if q_clean.is_some() {
+            conn.prepare(
+                "SELECT id, handle, display_name, preferred_presence, status_text, about_me,
+                        member_since, avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b
+                 FROM users
+                 WHERE handle LIKE ?1 OR LOWER(display_name) LIKE ?1
+                 ORDER BY handle ASC
+                 LIMIT ?2",
+            )?
+        } else {
+            conn.prepare(
+                "SELECT id, handle, display_name, preferred_presence, status_text, about_me,
+                        member_since, avatar_r, avatar_g, avatar_b, banner_r, banner_g, banner_b
+                 FROM users
+                 ORDER BY handle ASC
+                 LIMIT ?1",
+            )?
+        };
+
+        let mut users = Vec::new();
+        if let Some(q) = q_clean {
+            let pattern = format!("%{}%", q.to_ascii_lowercase());
+            let mut rows = stmt.query(params![pattern, capped])?;
+            while let Some(row) = rows.next()? {
+                users.push(Self::row_to_user(row)?);
+            }
+        } else {
+            let mut rows = stmt.query(params![capped])?;
+            while let Some(row) = rows.next()? {
+                users.push(Self::row_to_user(row)?);
+            }
+        }
+        Ok(users)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn authenticate_or_provision_ws_user(
+        &self,
+        raw_handle: &str,
+        display_name: Option<&str>,
+        auth_token: Option<&str>,
+        presence: WirePresence,
+        server_secret: Option<&str>,
+        require_auth: bool,
+        constant_time_eq: fn(&str, &str) -> bool,
+        hash_token: fn(&str) -> String,
+    ) -> Result<WireUser, DbError> {
+        let tok_opt = auth_token.map(str::trim).filter(|s| !s.is_empty());
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        // 1. Check per-user Bearer session token first.
+        if let Some(tok) = tok_opt {
+            if let Some(mut session_user) =
+                Self::find_user_by_session_token_conn(&tx, &hash_token(tok))?
+            {
+                let pres_str = presence_to_str(presence);
+                tx.execute(
+                    "UPDATE users SET preferred_presence = ?1 WHERE id = ?2",
+                    params![pres_str, session_user.id],
+                )?;
+                session_user.presence = presence;
+                tx.commit()?;
+                return Ok(session_user);
+            }
+        }
+
+        // 2. Enforce optional shared server secret / strict auth requirement.
+        if let Some(secret) = server_secret {
+            let authorized = tok_opt.is_some_and(|t| constant_time_eq(t, secret));
+            if !authorized {
+                return Err(DbError::Unauthorized(
+                    "Invalid or missing server auth token".to_string(),
+                ));
+            }
+        } else if require_auth {
+            return Err(DbError::Unauthorized(
+                "Authentication required: supply a valid token from POST /api/auth/login"
+                    .to_string(),
+            ));
+        }
+
+        // 3. Authenticate or auto-provision by handle (cannot impersonate password-protected users).
+        let handle = normalize_handle(raw_handle).map_err(DbError::BadRequest)?;
+        let pres_str = presence_to_str(presence);
+
+        let user = if let Some((mut existing, pw_hash)) =
+            Self::fetch_user_by_handle_conn(&tx, &handle)?
+        {
+            if pw_hash.is_some() {
+                return Err(DbError::Unauthorized(format!(
+                    "Handle '@{handle}' is password-protected; provide a valid auth token"
+                )));
+            }
+            if let Some(dn) = non_empty_trimmed(display_name) {
+                tx.execute(
+                    "UPDATE users SET display_name = ?1, preferred_presence = ?2 WHERE id = ?3",
+                    params![dn, pres_str, existing.id],
+                )?;
+                existing.display_name = dn;
+            } else {
+                tx.execute(
+                    "UPDATE users SET preferred_presence = ?1 WHERE id = ?2",
+                    params![pres_str, existing.id],
+                )?;
+            }
+            existing.presence = presence;
+            existing
+        } else {
+            Self::insert_unclaimed_user_conn(&tx, &handle, display_name, presence)?
+        };
+
+        tx.commit()?;
+        Ok(user)
+    }
+
+    pub fn set_preferred_presence(
+        &self,
+        user_id: &str,
+        presence: WirePresence,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE users SET preferred_presence = ?1 WHERE id = ?2",
+            params![presence_to_str(presence), user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_profile(
+        &self,
+        user_id: &str,
+        display_name: Option<&str>,
+        status_text: Option<Option<&str>>,
+        about_me: Option<&str>,
+    ) -> Result<WireUser, DbError> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let mut user = Self::fetch_user_by_id_conn(&tx, user_id)?
+            .ok_or_else(|| DbError::NotFound("User not found".to_string()))?;
+
+        if let Some(dn) = non_empty_trimmed(display_name) {
+            user.display_name = dn;
+        }
+        if let Some(st) = status_text {
+            user.status_text = st
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+        }
+        if let Some(about) = about_me {
+            user.about_me = about.trim().to_string();
+        }
+
+        tx.execute(
+            "UPDATE users SET display_name = ?1, status_text = ?2, about_me = ?3 WHERE id = ?4",
+            params![user.display_name, user.status_text, user.about_me, user.id],
+        )?;
+        tx.commit()?;
+        Ok(user)
+    }
+
+    pub fn get_or_create_dm(
+        &self,
+        requester_id: &str,
+        raw_peer_handle: &str,
+        peer_display_name: Option<&str>,
+        max_history: usize,
+    ) -> Result<(WireConversation, String, bool), DbError> {
+        let peer_handle = normalize_handle(raw_peer_handle).map_err(DbError::BadRequest)?;
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let requester = Self::fetch_user_by_id_conn(&tx, requester_id)?
+            .ok_or_else(|| DbError::NotFound("Requester not found".to_string()))?;
+
+        if requester.handle == peer_handle {
+            return Err(DbError::BadRequest(
+                "Cannot start a direct message conversation with yourself".to_string(),
+            ));
+        }
+
+        let peer = if let Some((existing_peer, _)) =
+            Self::fetch_user_by_handle_conn(&tx, &peer_handle)?
+        {
+            existing_peer
+        } else {
+            Self::insert_unclaimed_user_conn(
+                &tx,
+                &peer_handle,
+                peer_display_name,
+                WirePresence::Offline,
+            )?
+        };
+
+        let (user_a, user_b) = if requester.id < peer.id {
+            (requester.id.as_str(), peer.id.as_str())
+        } else {
+            (peer.id.as_str(), requester.id.as_str())
+        };
+
+        let existing_conv_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM conversations WHERE user_a_id = ?1 AND user_b_id = ?2",
+                params![user_a, user_b],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let (conv_id, newly_created) = match existing_conv_id {
+            Some(id) => (id, false),
+            None => {
+                let id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO conversations (id, user_a_id, user_b_id, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, user_a, user_b, fmt_ts(Utc::now())],
+                )?;
+                (id, true)
+            }
+        };
+
+        tx.execute(
+            "INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, unread_count, pinned, note)
+             VALUES (?1, ?2, 0, 0, '')",
+            params![conv_id, requester.id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, unread_count, pinned, note)
+             VALUES (?1, ?2, 0, 0, '')",
+            params![conv_id, peer.id],
+        )?;
+
+        tx.commit()?;
+
+        let conv = Self::load_conversation_for_user_conn(&conn, &conv_id, requester_id, max_history)?
+            .ok_or_else(|| DbError::Internal("Created conversation missing".to_string()))?;
+
+        Ok((conv, peer.id, newly_created))
+    }
+
+    fn load_recent_messages_conn(
+        conn: &Connection,
+        conversation_id: &str,
+        max_history: usize,
+    ) -> Result<Vec<WireMessage>, DbError> {
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to
+             FROM messages
+             WHERE conversation_id = ?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(params![conversation_id, max_history.max(1) as i64])?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            messages.push(Self::row_to_message(row)?);
+        }
+        messages.reverse();
+        Ok(messages)
+    }
+
+    fn load_conversation_for_user_conn(
+        conn: &Connection,
+        conversation_id: &str,
+        viewer_id: &str,
+        max_history: usize,
+    ) -> Result<Option<WireConversation>, DbError> {
+        let meta = conn
+            .query_row(
+                "SELECT c.id,
+                        cm.unread_count,
+                        cm.pinned,
+                        cm.note,
+                        p.id AS peer_id,
+                        p.handle AS peer_handle,
+                        p.display_name AS peer_display_name,
+                        p.preferred_presence AS peer_presence,
+                        p.status_text AS peer_status_text,
+                        p.about_me AS peer_about_me,
+                        p.member_since AS peer_member_since,
+                        p.avatar_r, p.avatar_g, p.avatar_b,
+                        p.banner_r, p.banner_g, p.banner_b
+                 FROM conversations c
+                 JOIN conversation_members cm
+                   ON cm.conversation_id = c.id AND cm.user_id = ?2
+                 JOIN users p
+                   ON p.id = CASE WHEN c.user_a_id = ?2 THEN c.user_b_id ELSE c.user_a_id END
+                 WHERE c.id = ?1 AND (c.user_a_id = ?2 OR c.user_b_id = ?2)",
+                params![conversation_id, viewer_id],
+                |row| {
+                    let pres: String = row.get("peer_presence")?;
+                    let peer = WireUser {
+                        id: row.get("peer_id")?,
+                        display_name: row.get("peer_display_name")?,
+                        handle: row.get("peer_handle")?,
+                        presence: str_to_presence(&pres),
+                        status_text: row.get("peer_status_text")?,
+                        about_me: row.get("peer_about_me")?,
+                        member_since: row.get("peer_member_since")?,
+                        avatar_color: WireRgb(
+                            row.get("avatar_r")?,
+                            row.get("avatar_g")?,
+                            row.get("avatar_b")?,
+                        ),
+                        banner_color: WireRgb(
+                            row.get("banner_r")?,
+                            row.get("banner_g")?,
+                            row.get("banner_b")?,
+                        ),
+                    };
+                    let unread_raw: i64 = row.get("unread_count")?;
+                    let pinned_raw: i64 = row.get("pinned")?;
+                    let note: String = row.get("note")?;
+                    Ok((peer, unread_raw.max(0) as u32, pinned_raw != 0, note))
+                },
+            )
+            .optional()?;
+
+        let Some((peer, unread_count, pinned, note)) = meta else {
+            return Ok(None);
+        };
+
+        let messages = Self::load_recent_messages_conn(conn, conversation_id, max_history)?;
+        Ok(Some(WireConversation {
+            id: conversation_id.to_string(),
+            peer,
+            messages,
+            unread_count,
+            peer_typing: false,
+            pinned,
+            note,
+        }))
+    }
+
+    pub fn load_conversation_for_user(
+        &self,
+        conversation_id: &str,
+        viewer_id: &str,
+        max_history: usize,
+    ) -> Result<Option<WireConversation>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Self::load_conversation_for_user_conn(&conn, conversation_id, viewer_id, max_history)
+    }
+
+    pub fn load_user_conversations(
+        &self,
+        viewer_id: &str,
+        max_history: usize,
+    ) -> Result<Vec<WireConversation>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT c.id
+             FROM conversations c
+             WHERE c.user_a_id = ?1 OR c.user_b_id = ?1",
+        )?;
+        let mut rows = stmt.query(params![viewer_id])?;
+        let mut conv_ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            conv_ids.push(row.get::<_, String>(0)?);
+        }
+        drop(rows);
+        drop(stmt);
+
+        let mut conversations = Vec::with_capacity(conv_ids.len());
+        for cid in conv_ids {
+            if let Some(conv) =
+                Self::load_conversation_for_user_conn(&conn, &cid, viewer_id, max_history)?
+            {
+                conversations.push(conv);
+            }
+        }
+
+        conversations.sort_by(|a, b| {
+            let a_last = a.messages.last().map(|m| m.created_at);
+            let b_last = b.messages.last().map(|m| m.created_at);
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b_last.cmp(&a_last))
+                .then_with(|| a.peer.display_name.cmp(&b.peer.display_name))
+        });
+
+        Ok(conversations)
+    }
+
+    pub fn list_peer_user_ids(&self, user_id: &str) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT CASE WHEN user_a_id = ?1 THEN user_b_id ELSE user_a_id END AS peer_id
+             FROM conversations
+             WHERE user_a_id = ?1 OR user_b_id = ?1",
+        )?;
+        let mut rows = stmt.query(params![user_id])?;
+        let mut peers = Vec::new();
+        while let Some(row) = rows.next()? {
+            peers.push(row.get::<_, String>(0)?);
+        }
+        Ok(peers)
+    }
+
+    pub fn get_conversation_peer_id(
+        &self,
+        conversation_id: &str,
+        requester_id: &str,
+    ) -> Result<String, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT user_a_id, user_b_id FROM conversations WHERE id = ?1",
+                params![conversation_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            None => Err(DbError::NotFound("Conversation not found".to_string())),
+            Some((a, b)) if a == requester_id => Ok(b),
+            Some((a, b)) if b == requester_id => Ok(a),
+            Some(_) => Err(DbError::Forbidden(
+                "You are not a participant in this conversation".to_string(),
+            )),
+        }
+    }
+
+    pub fn insert_message(
+        &self,
+        conversation_id: &str,
+        sender_id: &str,
+        local_id: &str,
+        content: &str,
+        reply_to: Option<&str>,
+    ) -> Result<(WireMessage, String, bool), DbError> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::BadRequest(
+                "Message content cannot be empty".to_string(),
+            ));
+        }
+        if trimmed.chars().count() > MAX_MESSAGE_LEN {
+            return Err(DbError::BadRequest(format!(
+                "Message exceeds maximum length of {MAX_MESSAGE_LEN} characters"
+            )));
+        }
+
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let participants: Option<(String, String)> = tx
+            .query_row(
+                "SELECT user_a_id, user_b_id FROM conversations WHERE id = ?1",
+                params![conversation_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let peer_id = match participants {
+            None => return Err(DbError::NotFound("Conversation not found".to_string())),
+            Some((a, b)) if a == sender_id => b,
+            Some((a, b)) if b == sender_id => a,
+            Some(_) => {
+                return Err(DbError::Forbidden(
+                    "You are not a participant in this conversation".to_string(),
+                ))
+            }
+        };
+
+        let clean_local_id = local_id.trim();
+        let local_id_opt = (!clean_local_id.is_empty()).then_some(clean_local_id);
+
+        if let Some(lid) = local_id_opt {
+            let existing = tx
+                .query_row(
+                    "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to
+                     FROM messages
+                     WHERE conversation_id = ?1 AND sender_id = ?2 AND client_local_id = ?3",
+                    params![conversation_id, sender_id, lid],
+                    |row| Ok(Self::row_to_message(row)),
+                )
+                .optional()?;
+            if let Some(res) = existing {
+                let msg = res?;
+                tx.commit()?;
+                return Ok((msg, peer_id, true));
+            }
+        }
+
+        let clean_reply = non_empty_trimmed(reply_to);
+        if let Some(ref rid) = clean_reply {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM messages WHERE id = ?1 AND conversation_id = ?2",
+                    params![rid, conversation_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(DbError::BadRequest(
+                    "Referenced reply message does not exist in this conversation".to_string(),
+                ));
+            }
+        }
+
+        let msg_id = Uuid::new_v4().to_string();
+        let created_at = Utc::now();
+        let created_str = fmt_ts(created_at);
+
+        tx.execute(
+            "INSERT INTO messages (id, conversation_id, sender_id, client_local_id, content, created_at, edited_at, reply_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+            params![
+                msg_id,
+                conversation_id,
+                sender_id,
+                local_id_opt,
+                trimmed,
+                created_str,
+                clean_reply
+            ],
+        )?;
+
+        tx.execute(
+            "UPDATE conversation_members
+             SET unread_count = unread_count + 1
+             WHERE conversation_id = ?1 AND user_id = ?2",
+            params![conversation_id, peer_id],
+        )?;
+
+        tx.commit()?;
+
+        let msg = WireMessage {
+            id: msg_id,
+            conversation_id: conversation_id.to_string(),
+            sender_id: sender_id.to_string(),
+            content: trimmed.to_string(),
+            created_at,
+            edited_at: None,
+            reply_to: clean_reply,
+            delivery: WireMessageDelivery::Sent,
+        };
+        Ok((msg, peer_id, false))
+    }
+
+    pub fn edit_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        requester_id: &str,
+        new_content: &str,
+    ) -> Result<(String, DateTime<Utc>, String), DbError> {
+        let trimmed = new_content.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::BadRequest(
+                "Edited message cannot be empty".to_string(),
+            ));
+        }
+        if trimmed.chars().count() > MAX_MESSAGE_LEN {
+            return Err(DbError::BadRequest(format!(
+                "Message exceeds maximum length of {MAX_MESSAGE_LEN} characters"
+            )));
+        }
+
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT m.sender_id, c.user_a_id, c.user_b_id
+                 FROM messages m
+                 JOIN conversations c ON c.id = m.conversation_id
+                 WHERE m.id = ?1 AND m.conversation_id = ?2",
+                params![message_id, conversation_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let Some((sender_id, user_a, user_b)) = row else {
+            return Err(DbError::NotFound("Message not found".to_string()));
+        };
+        if sender_id != requester_id {
+            return Err(DbError::Forbidden(
+                "You can only edit your own messages".to_string(),
+            ));
+        }
+        let peer_id = if user_a == requester_id {
+            user_b
+        } else {
+            user_a
+        };
+
+        let edited_at = Utc::now();
+        tx.execute(
+            "UPDATE messages SET content = ?1, edited_at = ?2 WHERE id = ?3",
+            params![trimmed, fmt_ts(edited_at), message_id],
+        )?;
+        tx.commit()?;
+
+        Ok((trimmed.to_string(), edited_at, peer_id))
+    }
+
+    pub fn delete_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        requester_id: &str,
+    ) -> Result<String, DbError> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT m.sender_id, c.user_a_id, c.user_b_id
+                 FROM messages m
+                 JOIN conversations c ON c.id = m.conversation_id
+                 WHERE m.id = ?1 AND m.conversation_id = ?2",
+                params![message_id, conversation_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let Some((sender_id, user_a, user_b)) = row else {
+            return Err(DbError::NotFound("Message not found".to_string()));
+        };
+        if sender_id != requester_id {
+            return Err(DbError::Forbidden(
+                "You can only delete your own messages".to_string(),
+            ));
+        }
+        let peer_id = if user_a == requester_id {
+            user_b
+        } else {
+            user_a
+        };
+
+        tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+        tx.commit()?;
+
+        Ok(peer_id)
+    }
+
+    pub fn mark_read(&self, conversation_id: &str, user_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE conversation_members SET unread_count = 0
+             WHERE conversation_id = ?1 AND user_id = ?2",
+            params![conversation_id, user_id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound("Conversation not found".to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn update_conversation_meta(
+        &self,
+        conversation_id: &str,
+        user_id: &str,
+        pinned: Option<bool>,
+        note: Option<&str>,
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT pinned, note FROM conversation_members
+                 WHERE conversation_id = ?1 AND user_id = ?2",
+                params![conversation_id, user_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let Some((cur_pinned, cur_note)) = existing else {
+            return Err(DbError::NotFound("Conversation not found".to_string()));
+        };
+
+        let next_pinned = pinned.map(|p| if p { 1 } else { 0 }).unwrap_or(cur_pinned);
+        let next_note = note.map(ToString::to_string).unwrap_or(cur_note);
+
+        tx.execute(
+            "UPDATE conversation_members SET pinned = ?1, note = ?2
+             WHERE conversation_id = ?3 AND user_id = ?4",
+            params![next_pinned, next_note, conversation_id, user_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_messages_paginated(
+        &self,
+        conversation_id: &str,
+        requester_id: &str,
+        limit: usize,
+        before_message_id: Option<&str>,
+    ) -> Result<Vec<WireMessage>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let participants: Option<(String, String)> = conn
+            .query_row(
+                "SELECT user_a_id, user_b_id FROM conversations WHERE id = ?1",
+                params![conversation_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        match participants {
+            None => return Err(DbError::NotFound("Conversation not found".to_string())),
+            Some((a, b)) if a == requester_id || b == requester_id => {}
+            Some(_) => {
+                return Err(DbError::Forbidden(
+                    "You are not a participant in this conversation".to_string(),
+                ))
+            }
+        }
+
+        let capped = limit.clamp(1, 200) as i64;
+        let mut messages = Vec::new();
+
+        if let Some(before_id) = non_empty_trimmed(before_message_id) {
+            let cursor: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT created_at, rowid FROM messages
+                     WHERE id = ?1 AND conversation_id = ?2",
+                    params![before_id, conversation_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+
+            let Some((cursor_ts, cursor_rowid)) = cursor else {
+                return Err(DbError::NotFound(
+                    "Pagination cursor message not found".to_string(),
+                ));
+            };
+
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to
+                 FROM messages
+                 WHERE conversation_id = ?1
+                   AND (created_at < ?2 OR (created_at = ?2 AND rowid < ?3))
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?4",
+            )?;
+            let mut rows = stmt.query(params![conversation_id, cursor_ts, cursor_rowid, capped])?;
+            while let Some(row) = rows.next()? {
+                messages.push(Self::row_to_message(row)?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to
+                 FROM messages
+                 WHERE conversation_id = ?1
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?2",
+            )?;
+            let mut rows = stmt.query(params![conversation_id, capped])?;
+            while let Some(row) = rows.next()? {
+                messages.push(Self::row_to_message(row)?);
+            }
+        }
+
+        messages.reverse();
+        Ok(messages)
+    }
+}

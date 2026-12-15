@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "crates/protocol", "crates/server"]
+default-members = ["."]
+resolver = "2"
+
 [package]
 name = "messaging-client"
 version = "0.1.0"
@@ -9,4 +14,14 @@ eframe = "0.31.1"
 egui = "0.31.1"
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 uuid = { version = "1.11", features = ["v4", "serde"] }
+messaging-protocol = { path = "crates/protocol" }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+http = "1"
+
+[dev-dependencies]
+messaging-server = { path = "crates/server" }
+tempfile = "3"

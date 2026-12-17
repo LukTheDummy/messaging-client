@@ -163,10 +163,9 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut AppState) {
                                 Some(("typing...".to_string(), theme::STATUS_ONLINE))
                             } else if let Some(ref st) = conv.peer.status_text {
                                 Some((truncate_preview(st, 22), theme::TEXT_MUTED))
-                            } else if let Some(last) = conv.last_message() {
-                                Some((truncate_preview(&last.content, 22), theme::TEXT_MUTED))
                             } else {
-                                None
+                                conv.last_message()
+                                    .map(|last| (truncate_preview(&last.content, 22), theme::TEXT_MUTED))
                             };
 
                             let clip = Rect::from_min_max(
@@ -361,9 +360,6 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut AppState) {
                         st.to_string()
                     } else {
                         match &state.connection {
-                            ConnectionState::MockLocal => {
-                                format!("@{} · Demo", state.current_user.handle)
-                            }
                             ConnectionState::Connected { .. } => {
                                 format!("@{}", state.current_user.handle)
                             }

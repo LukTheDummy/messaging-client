@@ -55,7 +55,7 @@ impl eframe::App for DiscordClientApp {
         self.state.poll_backend();
         let picking_file = self.state.poll_profile_file_picker();
 
-        // Keep animating smoothly while mock typing/reply timers or file dialogs are active.
+        // Keep animating smoothly while backend activity, typing indicators, or file dialogs are active.
         let active_typing = self
             .state
             .active_conversation()

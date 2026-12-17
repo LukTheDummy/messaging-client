@@ -212,7 +212,7 @@ impl AppState {
         let mut state = Self {
             settings_draft: config.clone(),
             config,
-            connection: ConnectionState::MockLocal,
+            connection: ConnectionState::Connecting,
             current_user: fallback_user,
             conversations: Vec::new(),
             active_conversation_id: None,
@@ -257,6 +257,11 @@ impl AppState {
     fn apply_event(&mut self, event: BackendEvent) {
         match event {
             BackendEvent::ConnectionChanged(conn) => {
+                if !matches!(conn, ConnectionState::Connected { .. }) {
+                    for conv in &mut self.conversations {
+                        conv.loading_older_messages = false;
+                    }
+                }
                 self.connection = conn;
             }
             BackendEvent::SyncSnapshot {
@@ -266,7 +271,11 @@ impl AppState {
                 self.current_user = current_user;
                 self.conversations = conversations;
                 self.sort_conversations();
-                if self.active_conversation_id.is_none() {
+                let active_missing = self
+                    .active_conversation_id
+                    .as_ref()
+                    .is_none_or(|id| !self.conversations.iter().any(|c| &c.id == id));
+                if active_missing {
                     self.active_conversation_id =
                         self.conversations.first().map(|c| c.id.clone());
                 }
@@ -376,7 +385,29 @@ impl AppState {
                     }
                 }
             }
+            BackendEvent::OlderMessagesLoaded {
+                conversation_id,
+                messages,
+                has_more,
+            } => {
+                if let Some(conv) = self.conversation_mut(&conversation_id) {
+                    conv.loading_older_messages = false;
+                    conv.has_more_history = has_more;
+                    let older: Vec<Message> = messages
+                        .into_iter()
+                        .filter(|m| !conv.messages.iter().any(|existing| existing.id == m.id))
+                        .collect();
+                    if !older.is_empty() {
+                        let mut combined = older;
+                        combined.append(&mut conv.messages);
+                        conv.messages = combined;
+                    }
+                }
+            }
             BackendEvent::ErrorBanner(err) => {
+                for conv in &mut self.conversations {
+                    conv.loading_older_messages = false;
+                }
                 self.banner_message = Some(err);
             }
         }
@@ -551,7 +582,7 @@ impl AppState {
         }
 
         // Most recent messages first, just like Discord's "New" sort order.
-        hits.sort_by(|a, b| b.message.created_at.cmp(&a.message.created_at));
+        hits.sort_by_key(|a| std::cmp::Reverse(a.message.created_at));
         hits
     }
 
@@ -679,6 +710,37 @@ impl AppState {
             conversation_id,
             message_id,
         });
+    }
+
+    pub fn load_older_messages(&mut self, conversation_id: ConversationId) {
+        let before_message_id = {
+            let Some(conv) = self.conversation_mut(&conversation_id) else {
+                return;
+            };
+            if !conv.has_more_history || conv.loading_older_messages {
+                return;
+            }
+            conv.loading_older_messages = true;
+            conv.messages.first().map(|m| m.id.clone())
+        };
+
+        self.backend.send_command(BackendCommand::LoadOlderMessages {
+            conversation_id,
+            before_message_id,
+            limit: 50,
+        });
+    }
+
+    pub fn save_conversation_note(&mut self, conversation_id: ConversationId, note: String) {
+        if let Some(conv) = self.conversation_mut(&conversation_id) {
+            conv.note = note.clone();
+        }
+        self.backend
+            .send_command(BackendCommand::UpdateConversationMeta {
+                conversation_id,
+                pinned: None,
+                note: Some(note),
+            });
     }
 
     pub fn start_new_dm(&mut self, handle: String, display_name: Option<String>) {
@@ -873,11 +935,13 @@ impl AppState {
 
     pub fn apply_server_settings(&mut self) {
         let new_config = self.settings_draft.clone();
-        let mode_changed = new_config.mode != self.config.mode;
+        let connection_identity_changed = new_config.server_url != self.config.server_url
+            || new_config.handle != self.config.handle
+            || new_config.auth_token != self.config.auth_token;
         self.config = new_config.clone();
         self.banner_message = None;
 
-        if mode_changed {
+        if connection_identity_changed {
             self.conversations.clear();
             self.active_conversation_id = None;
             self.replying_to = None;
@@ -885,23 +949,21 @@ impl AppState {
             self.highlighted_message = None;
             self.scroll_to_message = None;
             self.scroll_to_message_passes = 0;
-            self.backend = create_backend(&new_config);
-            self.poll_backend();
-        } else {
-            self.current_user.display_name = if new_config.display_name.trim().is_empty() {
-                "You".to_string()
-            } else {
-                new_config.display_name.clone()
-            };
-            self.current_user.handle = if new_config.handle.trim().is_empty() {
-                "you".to_string()
-            } else {
-                new_config.handle.trim_start_matches('@').to_string()
-            };
-            self.backend
-                .send_command(BackendCommand::Reconnect { config: new_config });
-            self.poll_backend();
         }
+
+        self.current_user.display_name = if new_config.display_name.trim().is_empty() {
+            "You".to_string()
+        } else {
+            new_config.display_name.clone()
+        };
+        self.current_user.handle = if new_config.handle.trim().is_empty() {
+            "you".to_string()
+        } else {
+            new_config.handle.trim_start_matches('@').to_string()
+        };
+        self.backend
+            .send_command(BackendCommand::Reconnect { config: new_config });
+        self.poll_backend();
 
         self.modal = ActiveModal::None;
     }

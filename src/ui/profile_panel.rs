@@ -12,6 +12,7 @@ pub fn render_profile_panel(ui: &mut Ui, state: &mut AppState) {
     let msg_count = conv_snapshot.messages.len();
     let conn_label = state.connection.label().to_string();
 
+    let mut note_to_save: Option<(crate::models::ConversationId, String)> = None;
     ScrollArea::vertical()
         .id_salt("profile_panel_scroll")
         .auto_shrink([false, false])
@@ -137,7 +138,7 @@ pub fn render_profile_panel(ui: &mut Ui, state: &mut AppState) {
                             );
                             ui.add_space(4.0);
                             if let Some(active) = state.active_conversation_mut() {
-                                ui.add(
+                                let note_resp = ui.add(
                                     TextEdit::multiline(&mut active.note)
                                         .hint_text(
                                             RichText::new("Click to add a note")
@@ -148,6 +149,9 @@ pub fn render_profile_panel(ui: &mut Ui, state: &mut AppState) {
                                         .desired_rows(2)
                                         .desired_width(f32::INFINITY),
                                 );
+                                if note_resp.lost_focus() {
+                                    note_to_save = Some((active.id.clone(), active.note.clone()));
+                                }
                             }
                         });
 
@@ -197,6 +201,10 @@ pub fn render_profile_panel(ui: &mut Ui, state: &mut AppState) {
                     ui.add_space(16.0);
                 });
         });
+
+    if let Some((cid, note)) = note_to_save {
+        state.save_conversation_note(cid, note);
+    }
 }
 
 fn draw_card_divider(ui: &mut Ui) {

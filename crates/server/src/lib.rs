@@ -66,6 +66,7 @@ pub fn build_router(ctx: AppContext) -> Router {
             "/api/conversations/{id}/messages",
             get(rest::list_conversation_messages),
         )
+        .route("/api/messages/search", get(rest::search_messages))
         .route("/api/admin/status", get(admin::status))
         .route("/api/admin/connections", get(admin::list_connections))
         .route(
@@ -166,6 +167,42 @@ pub async fn serve(
         ctx.settings.heartbeat_interval_secs,
         ctx.settings.heartbeat_timeout_secs
     );
+
+    let db_stats_handle = ctx.db.clone();
+    if let Ok(Ok(stats)) =
+        tokio::task::spawn_blocking(move || db_stats_handle.server_db_stats()).await
+    {
+        tracing::info!(
+            "  Storage:        {} ({} users, {} conversations, {} saved messages)",
+            ctx.settings.db_path,
+            stats.total_users,
+            stats.total_conversations,
+            stats.total_messages
+        );
+    }
+
+    if ctx.settings.db_path != ":memory:" {
+        let wal_db = ctx.db.clone();
+        let mut wal_shutdown_rx = ctx.manager.subscribe_shutdown();
+        tokio::spawn(async move {
+            let interval_dur = Duration::from_secs(300);
+            let mut ticker =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval_dur, interval_dur);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let db_ref = wal_db.clone();
+                        let _ = tokio::task::spawn_blocking(move || db_ref.checkpoint_wal_passive()).await;
+                    }
+                    _ = wal_shutdown_rx.changed() => {
+                        if *wal_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     let app = build_router(ctx.clone());
     let shutdown_ctx = ctx.clone();

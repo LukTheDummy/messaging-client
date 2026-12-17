@@ -7,8 +7,8 @@ use http_body_util::BodyExt;
 use messaging_protocol::{
     AdminBansResponse, AdminConnectionInfo, AdminRuntimeConfig, AdminServerStatusResponse,
     AuthResponse, BroadcastResponse, ClientFrame, DbCheckpointResponse, HealthResponse,
-    KickResponse, MessagesPageResponse, ServerFrame, ServerInfoResponse, WireAttachment,
-    WireAttachmentKind, WirePresence, WireRgb, WireUser,
+    KickResponse, MessagesPageResponse, SearchMessagesResponse, ServerFrame, ServerInfoResponse,
+    WireAttachment, WireAttachmentKind, WirePresence, WireRgb, WireUser,
 };
 use messaging_server::config::ServerSettings;
 use messaging_server::{build_router, serve_listener, AppContext};
@@ -713,6 +713,7 @@ async fn ws_dm_dedup_messaging_permissions_typing_and_sqlite_persistence() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert!(page1.has_more);
     assert_eq!(page1.messages.len(), 2);
     assert_eq!(page1.messages[0].id, bob_msg1.id);
     assert_eq!(page1.messages[1].id, bob_msg2.id);
@@ -731,6 +732,7 @@ async fn ws_dm_dedup_messaging_permissions_typing_and_sqlite_persistence() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert!(!page2.has_more);
     assert_eq!(page2.messages.len(), 1);
     assert_eq!(page2.messages[0].id, sent_msg.id);
 
@@ -1461,6 +1463,7 @@ async fn admin_api_management_bans_kicks_live_config_broadcast_and_checkpoint() 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(adm_status.online_users, 2);
     assert_eq!(adm_status.active_connections, 2);
+    assert_eq!(adm_status.db_path.as_deref(), Some(ctx.settings.db_path.as_str()));
 
     let (status, conns): (StatusCode, Vec<AdminConnectionInfo>) = http_json(
         &app,
@@ -1706,5 +1709,261 @@ async fn admin_api_management_bans_kicks_live_config_broadcast_and_checkpoint() 
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ckpt.busy, 0);
+}
+
+#[tokio::test]
+async fn server_saves_full_history_in_nested_sqlite_supports_ws_pagination_and_search() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("data").join("nested").join("relay.db");
+    let db_path_str = db_path.to_str().unwrap().to_string();
+
+    let mut settings = ServerSettings::in_memory_for_tests();
+    settings.db_path = db_path_str.clone();
+    settings.max_history = 2;
+
+    let (base_url, ws_url, ctx) = spawn_test_server(settings).await;
+    assert!(db_path.exists());
+    let app = build_router(ctx.clone());
+
+    let (_, alice_auth): (StatusCode, AuthResponse) = http_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/register")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"handle":"alice","display_name":"Alice","password":"password123"}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    let (_, bob_auth): (StatusCode, AuthResponse) = http_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/register")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"handle":"bob","display_name":"Bob","password":"password123"}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    let (_, eve_auth): (StatusCode, AuthResponse) = http_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/register")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"handle":"eve","display_name":"Eve","password":"password123"}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+
+    let ws_a = connect_ws(&ws_url, Some(&alice_auth.token)).await;
+    let (mut a_sink, mut a_stream) = ws_a.split();
+    send_frame(
+        &mut a_sink,
+        &ClientFrame::Authenticate {
+            handle: "alice".to_string(),
+            display_name: None,
+            auth_token: Some(alice_auth.token.clone()),
+            presence: WirePresence::Online,
+        },
+    )
+    .await;
+    assert!(matches!(recv_frame(&mut a_stream).await, ServerFrame::SyncSnapshot { .. }));
+
+    send_frame(
+        &mut a_sink,
+        &ClientFrame::StartConversation {
+            handle: "bob".to_string(),
+            display_name: None,
+        },
+    )
+    .await;
+    let conv_id = match recv_frame(&mut a_stream).await {
+        ServerFrame::ConversationCreated { conversation, .. } => conversation.id,
+        other => panic!("expected ConversationCreated, got {other:?}"),
+    };
+
+    for idx in 1..=5 {
+        send_frame(
+            &mut a_sink,
+            &ClientFrame::SendMessage {
+                conversation_id: conv_id.clone(),
+                local_id: format!("loc_{idx}"),
+                content: if idx == 1 {
+                    "Early archive keyword: pineapple".to_string()
+                } else {
+                    format!("Message #{idx}")
+                },
+                reply_to: None,
+                attachments: Vec::new(),
+            },
+        )
+        .await;
+        match recv_frame(&mut a_stream).await {
+            ServerFrame::MessageSent { .. } => {}
+            other => panic!("expected MessageSent, got {other:?}"),
+        }
+    }
+
+    // Reconnect Bob on a fresh WS session -> SyncSnapshot caps to max_history=2 and sets has_more_history=true.
+    let ws_b = connect_ws(&ws_url, Some(&bob_auth.token)).await;
+    let (mut b_sink, mut b_stream) = ws_b.split();
+    send_frame(
+        &mut b_sink,
+        &ClientFrame::Authenticate {
+            handle: "bob".to_string(),
+            display_name: None,
+            auth_token: Some(bob_auth.token.clone()),
+            presence: WirePresence::Online,
+        },
+    )
+    .await;
+    let bob_snap_conv = match recv_frame(&mut b_stream).await {
+        ServerFrame::SyncSnapshot { conversations, .. } => {
+            assert_eq!(conversations.len(), 1);
+            conversations.into_iter().next().unwrap()
+        }
+        other => panic!("expected SyncSnapshot, got {other:?}"),
+    };
+    assert!(bob_snap_conv.has_more_history);
+    assert_eq!(bob_snap_conv.messages.len(), 2);
+    assert_eq!(bob_snap_conv.messages[0].content, "Message #4");
+    assert_eq!(bob_snap_conv.messages[1].content, "Message #5");
+
+    // Bob requests older messages over WebSocket using LoadMessages.
+    send_frame(
+        &mut b_sink,
+        &ClientFrame::LoadMessages {
+            conversation_id: conv_id.clone(),
+            before_message_id: Some(bob_snap_conv.messages[0].id.clone()),
+            limit: Some(2),
+        },
+    )
+    .await;
+    let page1 = match recv_frame(&mut b_stream).await {
+        ServerFrame::MessagesPage {
+            conversation_id,
+            messages,
+            has_more,
+        } => {
+            assert_eq!(conversation_id, conv_id);
+            assert!(has_more);
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0].content, "Message #2");
+            assert_eq!(messages[1].content, "Message #3");
+            messages
+        }
+        other => panic!("expected MessagesPage, got {other:?}"),
+    };
+
+    send_frame(
+        &mut b_sink,
+        &ClientFrame::LoadMessages {
+            conversation_id: conv_id.clone(),
+            before_message_id: Some(page1[0].id.clone()),
+            limit: Some(2),
+        },
+    )
+    .await;
+    match recv_frame(&mut b_stream).await {
+        ServerFrame::MessagesPage {
+            messages, has_more, ..
+        } => {
+            assert!(!has_more);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].content, "Early archive keyword: pineapple");
+        }
+        other => panic!("expected final MessagesPage, got {other:?}"),
+    }
+
+    // Non-participant Eve cannot paginate Alice & Bob's conversation over WS.
+    let ws_e = connect_ws(&ws_url, Some(&eve_auth.token)).await;
+    let (mut e_sink, mut e_stream) = ws_e.split();
+    send_frame(
+        &mut e_sink,
+        &ClientFrame::Authenticate {
+            handle: "eve".to_string(),
+            display_name: None,
+            auth_token: Some(eve_auth.token.clone()),
+            presence: WirePresence::Online,
+        },
+    )
+    .await;
+    assert!(matches!(recv_frame(&mut e_stream).await, ServerFrame::SyncSnapshot { .. }));
+    send_frame(
+        &mut e_sink,
+        &ClientFrame::LoadMessages {
+            conversation_id: conv_id.clone(),
+            before_message_id: None,
+            limit: Some(10),
+        },
+    )
+    .await;
+    match recv_frame(&mut e_stream).await {
+        ServerFrame::Error { message } => assert!(message.contains("participant")),
+        other => panic!("expected Forbidden Error for Eve, got {other:?}"),
+    }
+
+    // REST full-history search finds the archived message beyond max_history.
+    let (status, search_res): (StatusCode, SearchMessagesResponse) = http_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/messages/search?q=pineapple&conversation_id={conv_id}"))
+            .header("authorization", format!("Bearer {}", bob_auth.token))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(search_res.query, "pineapple");
+    assert_eq!(search_res.messages.len(), 1);
+    assert_eq!(
+        search_res.messages[0].content,
+        "Early archive keyword: pineapple"
+    );
+
+    // Non-participant Eve cannot search Alice & Bob's conversation.
+    let eve_search_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/messages/search?q=pineapple&conversation_id={conv_id}"))
+                .header("authorization", format!("Bearer {}", eve_auth.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(eve_search_resp.status(), StatusCode::FORBIDDEN);
+
+    // Global search for Eve returns empty.
+    let (status, eve_global): (StatusCode, SearchMessagesResponse) = http_json(
+        &app,
+        Request::builder()
+            .uri("/api/messages/search?q=pineapple")
+            .header("authorization", format!("Bearer {}", eve_auth.token))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(eve_global.messages.is_empty());
+
+    // Reopen database directly from disk to verify full message saving persisted.
+    let _ = base_url;
+    let reopened = messaging_server::db::Database::open(&db_path_str).unwrap();
+    let stats = reopened.server_db_stats().unwrap();
+    assert_eq!(stats.total_messages, 5);
+    let (all_saved, has_more) = reopened
+        .list_messages_paginated(&conv_id, &alice_auth.user.id, 50, None)
+        .unwrap();
+    assert!(!has_more);
+    assert_eq!(all_saved.len(), 5);
 }
 

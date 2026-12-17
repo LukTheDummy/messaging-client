@@ -125,6 +125,8 @@ pub struct WireConversation {
     pub peer_typing: bool,
     pub pinned: bool,
     pub note: String,
+    #[serde(default)]
+    pub has_more_history: bool,
 }
 
 /// Frames sent from the client to the WebSocket server.
@@ -207,6 +209,13 @@ pub enum ClientFrame {
         #[serde(default)]
         note: Option<String>,
     },
+    LoadMessages {
+        conversation_id: String,
+        #[serde(default)]
+        before_message_id: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     Ping,
 }
 
@@ -259,6 +268,12 @@ pub enum ServerFrame {
     },
     Error {
         message: String,
+    },
+    MessagesPage {
+        conversation_id: String,
+        messages: Vec<WireMessage>,
+        #[serde(default)]
+        has_more: bool,
     },
     Pong,
 }
@@ -425,6 +440,8 @@ pub struct AdminServerStatusResponse {
     pub heartbeat_interval_secs: u64,
     pub heartbeat_timeout_secs: u64,
     pub max_ws_frame_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_path: Option<String>,
     pub config: AdminRuntimeConfig,
 }
 
@@ -509,6 +526,15 @@ pub struct ErrorResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessagesPageResponse {
     pub conversation_id: String,
+    pub messages: Vec<WireMessage>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// Response payload for `GET /api/messages/search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchMessagesResponse {
+    pub query: String,
     pub messages: Vec<WireMessage>,
 }
 
@@ -600,6 +626,7 @@ mod tests {
             peer_typing: false,
             pinned: true,
             note: "Friend".to_string(),
+            has_more_history: false,
         }
     }
 
@@ -690,6 +717,11 @@ mod tests {
                 pinned: Some(true),
                 note: Some("note".to_string()),
             },
+            ClientFrame::LoadMessages {
+                conversation_id: "conv_1".to_string(),
+                before_message_id: Some("m_1".to_string()),
+                limit: Some(50),
+            },
             ClientFrame::Ping,
         ];
 
@@ -723,7 +755,7 @@ mod tests {
             },
             ServerFrame::MessageReceived {
                 conversation_id: "conv_1".to_string(),
-                message: msg,
+                message: msg.clone(),
                 conversation: Some(conv.clone()),
             },
             ServerFrame::MessageEdited {
@@ -755,6 +787,11 @@ mod tests {
             },
             ServerFrame::Error {
                 message: "bad request".to_string(),
+            },
+            ServerFrame::MessagesPage {
+                conversation_id: "conv_1".to_string(),
+                messages: vec![msg],
+                has_more: true,
             },
             ServerFrame::Pong,
         ];
@@ -811,6 +848,7 @@ mod tests {
             heartbeat_interval_secs: 20,
             heartbeat_timeout_secs: 60,
             max_ws_frame_bytes: 2 * 1024 * 1024,
+            db_path: Some("relay.db".to_string()),
             config: AdminRuntimeConfig {
                 server_name: "Relay".to_string(),
                 public_url: Some("wss://chat.example.com/ws".to_string()),
@@ -853,5 +891,32 @@ mod tests {
         let info_json = serde_json::to_string(&server_info).unwrap();
         let info_back: ServerInfoResponse = serde_json::from_str(&info_json).unwrap();
         assert_eq!(info_back, server_info);
+
+        let msg = sample_message("m_10", "conv_1", "u_alice");
+        let page = MessagesPageResponse {
+            conversation_id: "conv_1".to_string(),
+            messages: vec![msg.clone()],
+            has_more: true,
+        };
+        let page_json = serde_json::to_string(&page).unwrap();
+        let page_back: MessagesPageResponse = serde_json::from_str(&page_json).unwrap();
+        assert_eq!(page_back, page);
+
+        let legacy_page: MessagesPageResponse =
+            serde_json::from_str(r#"{"conversation_id":"conv_1","messages":[]}"#).unwrap();
+        assert!(!legacy_page.has_more);
+
+        let search_resp = SearchMessagesResponse {
+            query: "protocol".to_string(),
+            messages: vec![msg],
+        };
+        let search_json = serde_json::to_string(&search_resp).unwrap();
+        let search_back: SearchMessagesResponse = serde_json::from_str(&search_json).unwrap();
+        assert_eq!(search_back, search_resp);
+
+        let legacy_status_json = status_json.replace(r#","db_path":"relay.db""#, "");
+        let legacy_status: AdminServerStatusResponse =
+            serde_json::from_str(&legacy_status_json).unwrap();
+        assert_eq!(legacy_status.db_path, None);
     }
 }

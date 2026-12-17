@@ -489,6 +489,7 @@
           <div class="kv-key">Auth Policy</div><div>${status.require_auth ? 'Registered tokens required' : 'Open handles'}${status.has_server_secret ? ' + server secret' : ''}</div>
           <div class="kv-key">Proxy Headers</div><div>${status.trust_proxy ? 'Trusted (X-Forwarded-For)' : 'Direct TCP IP'}</div>
           <div class="kv-key">WS Heartbeat</div><div>Ping every ${status.heartbeat_interval_secs}s · Timeout ${status.heartbeat_timeout_secs}s</div>
+          <div class="kv-key">Message Storage</div><div class="mono">${esc(status.db_path || 'relay.db')}</div>
         `;
 
         populateConfigForm(status.config);

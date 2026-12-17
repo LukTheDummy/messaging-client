@@ -229,7 +229,7 @@ impl Message {
             .split_whitespace()
             .filter(|tok| tok.starts_with("http://") || tok.starts_with("https://"))
             .map(|tok| {
-                tok.trim_end_matches(|c: char| matches!(c, '.' | ',' | ')' | ']' | '!' | '?'))
+                tok.trim_end_matches(['.', ',', ')', ']', '!', '?'])
                     .to_string()
             })
             .collect()
@@ -246,6 +246,10 @@ pub struct DirectConversation {
     pub peer_typing: bool,
     pub pinned: bool,
     pub note: String,
+    #[serde(default)]
+    pub has_more_history: bool,
+    #[serde(skip)]
+    pub loading_older_messages: bool,
 }
 
 impl DirectConversation {
@@ -262,20 +266,9 @@ impl DirectConversation {
     }
 }
 
-/// Backend mode selected in the client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum BackendMode {
-    /// Local simulated backend so the client can be used and tested before the server is ready.
-    #[default]
-    Mock,
-    /// Connects to the user's real backend server (wired in `src/backend/remote.rs`).
-    Remote,
-}
-
-/// Connection configuration for attaching to the user's server once it is ready.
+/// Connection configuration for attaching to the Relay messaging server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
-    pub mode: BackendMode,
     pub server_url: String,
     pub auth_token: String,
     pub display_name: String,
@@ -285,7 +278,6 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            mode: BackendMode::Mock,
             server_url: "ws://127.0.0.1:8080/ws".to_string(),
             auth_token: String::new(),
             display_name: "You".to_string(),
@@ -297,7 +289,6 @@ impl Default for ServerConfig {
 /// Current network connection state displayed in the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
-    MockLocal,
     Disconnected { reason: String },
     Connecting,
     Connected { server_url: String },
@@ -306,7 +297,6 @@ pub enum ConnectionState {
 impl ConnectionState {
     pub fn label(&self) -> &'static str {
         match self {
-            ConnectionState::MockLocal => "Demo Mode (Local)",
             ConnectionState::Disconnected { .. } => "Waiting for Server",
             ConnectionState::Connecting => "Connecting...",
             ConnectionState::Connected { .. } => "Connected",

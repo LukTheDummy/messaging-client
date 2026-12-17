@@ -232,6 +232,16 @@ impl Database {
         let conn = if path == ":memory:" {
             Connection::open_in_memory()?
         } else {
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        DbError::Internal(format!(
+                            "Failed to create database directory '{}': {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+            }
             Connection::open(path)?
         };
         let mut db = Self {
@@ -261,7 +271,7 @@ impl Database {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
+            PRAGMA synchronous = FULL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 10000;
             PRAGMA temp_store = MEMORY;
@@ -996,7 +1006,8 @@ impl Database {
         conn: &Connection,
         conversation_id: &str,
         max_history: usize,
-    ) -> Result<Vec<WireMessage>, DbError> {
+    ) -> Result<(Vec<WireMessage>, bool), DbError> {
+        let limit = max_history.max(1);
         let mut stmt = conn.prepare(
             "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to, attachments_json
              FROM messages
@@ -1004,13 +1015,17 @@ impl Database {
              ORDER BY created_at DESC, rowid DESC
              LIMIT ?2",
         )?;
-        let mut rows = stmt.query(params![conversation_id, max_history.max(1) as i64])?;
+        let mut rows = stmt.query(params![conversation_id, (limit + 1) as i64])?;
         let mut messages = Vec::new();
         while let Some(row) = rows.next()? {
             messages.push(Self::row_to_message(row)?);
         }
+        let has_more = messages.len() > limit;
+        if has_more {
+            messages.truncate(limit);
+        }
         messages.reverse();
-        Ok(messages)
+        Ok((messages, has_more))
     }
 
     fn load_conversation_for_user_conn(
@@ -1077,7 +1092,8 @@ impl Database {
             return Ok(None);
         };
 
-        let messages = Self::load_recent_messages_conn(conn, conversation_id, max_history)?;
+        let (messages, has_more_history) =
+            Self::load_recent_messages_conn(conn, conversation_id, max_history)?;
         Ok(Some(WireConversation {
             id: conversation_id.to_string(),
             peer,
@@ -1086,6 +1102,7 @@ impl Database {
             peer_typing: false,
             pinned,
             note,
+            has_more_history,
         }))
     }
 
@@ -1479,7 +1496,7 @@ impl Database {
         requester_id: &str,
         limit: usize,
         before_message_id: Option<&str>,
-    ) -> Result<Vec<WireMessage>, DbError> {
+    ) -> Result<(Vec<WireMessage>, bool), DbError> {
         let conn = self.read_conn();
         let participants: Option<(String, String)> = conn
             .query_row(
@@ -1499,7 +1516,8 @@ impl Database {
             }
         }
 
-        let capped = limit.clamp(1, 200) as i64;
+        let capped = limit.clamp(1, 200);
+        let fetch_limit = (capped + 1) as i64;
         let mut messages = Vec::new();
 
         if let Some(before_id) = non_empty_trimmed(before_message_id) {
@@ -1526,7 +1544,12 @@ impl Database {
                  ORDER BY created_at DESC, rowid DESC
                  LIMIT ?4",
             )?;
-            let mut rows = stmt.query(params![conversation_id, cursor_ts, cursor_rowid, capped])?;
+            let mut rows = stmt.query(params![
+                conversation_id,
+                cursor_ts,
+                cursor_rowid,
+                fetch_limit
+            ])?;
             while let Some(row) = rows.next()? {
                 messages.push(Self::row_to_message(row)?);
             }
@@ -1538,13 +1561,86 @@ impl Database {
                  ORDER BY created_at DESC, rowid DESC
                  LIMIT ?2",
             )?;
-            let mut rows = stmt.query(params![conversation_id, capped])?;
+            let mut rows = stmt.query(params![conversation_id, fetch_limit])?;
             while let Some(row) = rows.next()? {
                 messages.push(Self::row_to_message(row)?);
             }
         }
 
+        let has_more = messages.len() > capped;
+        if has_more {
+            messages.truncate(capped);
+        }
         messages.reverse();
+        Ok((messages, has_more))
+    }
+
+    pub fn search_messages_for_user(
+        &self,
+        requester_id: &str,
+        conversation_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<WireMessage>, DbError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::BadRequest(
+                "Search query cannot be empty".to_string(),
+            ));
+        }
+
+        let conn = self.read_conn();
+        let pattern = format!("%{}%", trimmed.to_ascii_lowercase());
+        let capped = limit.clamp(1, 200) as i64;
+        let mut messages = Vec::new();
+
+        if let Some(cid) = non_empty_trimmed(conversation_id) {
+            let participants: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT user_a_id, user_b_id FROM conversations WHERE id = ?1",
+                    params![cid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+
+            match participants {
+                None => return Err(DbError::NotFound("Conversation not found".to_string())),
+                Some((a, b)) if a == requester_id || b == requester_id => {}
+                Some(_) => {
+                    return Err(DbError::Forbidden(
+                        "You are not a participant in this conversation".to_string(),
+                    ))
+                }
+            }
+
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, sender_id, content, created_at, edited_at, reply_to, attachments_json
+                 FROM messages
+                 WHERE conversation_id = ?1
+                   AND (LOWER(content) LIKE ?2 OR LOWER(attachments_json) LIKE ?2)
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?3",
+            )?;
+            let mut rows = stmt.query(params![cid, pattern, capped])?;
+            while let Some(row) = rows.next()? {
+                messages.push(Self::row_to_message(row)?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.conversation_id, m.sender_id, m.content, m.created_at, m.edited_at, m.reply_to, m.attachments_json
+                 FROM messages m
+                 JOIN conversations c ON c.id = m.conversation_id
+                 WHERE (c.user_a_id = ?1 OR c.user_b_id = ?1)
+                   AND (LOWER(m.content) LIKE ?2 OR LOWER(m.attachments_json) LIKE ?2)
+                 ORDER BY m.created_at DESC, m.rowid DESC
+                 LIMIT ?3",
+            )?;
+            let mut rows = stmt.query(params![requester_id, pattern, capped])?;
+            while let Some(row) = rows.next()? {
+                messages.push(Self::row_to_message(row)?);
+            }
+        }
+
         Ok(messages)
     }
 
@@ -2014,6 +2110,14 @@ impl Database {
     pub fn checkpoint_wal(&self) -> Result<(i64, i64, i64), DbError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let res = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        Ok(res)
+    }
+
+    pub fn checkpoint_wal_passive(&self) -> Result<(i64, i64, i64), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let res = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
         Ok(res)

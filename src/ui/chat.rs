@@ -15,6 +15,7 @@ enum MessageAction {
     Edit(ConversationId, Message),
     Delete(ConversationId, MessageId),
     EditOwnProfile,
+    LoadOlder(ConversationId),
 }
 
 /// Center Discord chat view (`#313338`): header bar, message feed, typing indicator, and composer.
@@ -79,6 +80,7 @@ pub fn render_chat(ui: &mut Ui, state: &mut AppState) {
             MessageAction::Edit(cid, msg) => state.start_edit(cid, &msg),
             MessageAction::Delete(cid, mid) => state.delete_message(cid, mid),
             MessageAction::EditOwnProfile => state.open_edit_profile_modal(),
+            MessageAction::LoadOlder(cid) => state.load_older_messages(cid),
         }
     }
 
@@ -259,7 +261,6 @@ fn render_chat_header(ui: &mut Ui, state: &mut AppState) {
 
                     // Clickable connection status pill (compact fixed-width container).
                     let (pill_dot, pill_text, pill_w) = match &state.connection {
-                        ConnectionState::MockLocal => (theme::BLURPLE, "Demo Mode", 96.0),
                         ConnectionState::Connected { .. } => {
                             (theme::STATUS_ONLINE, "Connected", 92.0)
                         }
@@ -373,41 +374,70 @@ fn render_message_feed_inner(
     let scroll_out = scroll.show(ui, |ui| {
         ui.add_space(20.0);
 
-        // Discord-style "beginning of DM history" hero block.
-        Frame::new()
-            .inner_margin(Margin::symmetric(16, 4))
-            .show(ui, |ui| {
-                widgets::draw_avatar(
-                    ui,
-                    72.0,
-                    &conv.peer.initials(),
-                    conv.peer.avatar_color.to_color32(),
-                    conv.peer.avatar_image.as_deref(),
-                    None,
-                    theme::BG_CHAT,
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(&conv.peer.display_name)
-                        .color(theme::TEXT_PRIMARY)
-                        .strong()
-                        .size(26.0),
-                );
-                ui.label(
-                    RichText::new(format!("@{}", conv.peer.handle))
-                        .color(theme::TEXT_SECONDARY)
-                        .size(16.0),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!(
-                        "This is the beginning of your direct message history with {}.",
-                        conv.peer.display_name
-                    ))
-                    .color(theme::TEXT_MUTED)
-                    .size(13.5),
-                );
+        if conv.has_more_history {
+            ui.vertical_centered(|ui| {
+                let label = if conv.loading_older_messages {
+                    "Loading older messages..."
+                } else {
+                    "Load older messages"
+                };
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .color(if conv.loading_older_messages {
+                            theme::TEXT_MUTED
+                        } else {
+                            theme::TEXT_PRIMARY
+                        })
+                        .size(12.5),
+                )
+                .fill(theme::BG_SIDEBAR)
+                .stroke(Stroke::new(1.0_f32, theme::DIVIDER_DARK))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(170.0, 30.0));
+                if ui
+                    .add_enabled(!conv.loading_older_messages, btn)
+                    .clicked()
+                {
+                    pending_action = Some(MessageAction::LoadOlder(conv.id.clone()));
+                }
             });
+        } else {
+            // Discord-style "beginning of DM history" hero block.
+            Frame::new()
+                .inner_margin(Margin::symmetric(16, 4))
+                .show(ui, |ui| {
+                    widgets::draw_avatar(
+                        ui,
+                        72.0,
+                        &conv.peer.initials(),
+                        conv.peer.avatar_color.to_color32(),
+                        conv.peer.avatar_image.as_deref(),
+                        None,
+                        theme::BG_CHAT,
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(&conv.peer.display_name)
+                            .color(theme::TEXT_PRIMARY)
+                            .strong()
+                            .size(26.0),
+                    );
+                    ui.label(
+                        RichText::new(format!("@{}", conv.peer.handle))
+                            .color(theme::TEXT_SECONDARY)
+                            .size(16.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "This is the beginning of your direct message history with {}.",
+                            conv.peer.display_name
+                        ))
+                        .color(theme::TEXT_MUTED)
+                        .size(13.5),
+                    );
+                });
+        }
 
         ui.add_space(12.0);
 
@@ -1199,6 +1229,8 @@ mod tests {
             peer_typing: false,
             pinned: true,
             note: String::new(),
+            has_more_history: false,
+            loading_older_messages: false,
         };
         let conv2 = DirectConversation {
             id: conv2_id.clone(),
@@ -1208,6 +1240,8 @@ mod tests {
             peer_typing: false,
             pinned: false,
             note: String::new(),
+            has_more_history: false,
+            loading_older_messages: false,
         };
 
         let backend = TestBackend {

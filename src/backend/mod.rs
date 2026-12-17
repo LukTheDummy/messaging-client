@@ -1,10 +1,9 @@
-pub mod mock;
 pub mod remote;
 
 use chrono::{DateTime, Utc};
 
 use crate::models::{
-    BackendMode, ConnectionState, ConversationId, DirectConversation, Message, MessageId, Presence,
+    ConnectionState, ConversationId, DirectConversation, Message, MessageId, Presence,
     ServerConfig, User, UserId,
 };
 
@@ -47,6 +46,16 @@ pub enum BackendCommand {
         banner_color: crate::models::Rgb,
         avatar_image: Option<String>,
         banner_image: Option<String>,
+    },
+    LoadOlderMessages {
+        conversation_id: ConversationId,
+        before_message_id: Option<MessageId>,
+        limit: usize,
+    },
+    UpdateConversationMeta {
+        conversation_id: ConversationId,
+        pinned: Option<bool>,
+        note: Option<String>,
     },
     Reconnect {
         config: ServerConfig,
@@ -95,6 +104,11 @@ pub enum BackendEvent {
         user_id: UserId,
         presence: Presence,
     },
+    OlderMessagesLoaded {
+        conversation_id: ConversationId,
+        messages: Vec<Message>,
+        has_more: bool,
+    },
     ErrorBanner(String),
 }
 
@@ -116,10 +130,7 @@ pub trait MessagingBackend {
     }
 }
 
-/// Factory helper to instantiate either the local demo backend or the remote server backend.
+/// Factory helper to instantiate the remote server backend.
 pub fn create_backend(config: &ServerConfig) -> Box<dyn MessagingBackend> {
-    match config.mode {
-        BackendMode::Mock => Box::new(mock::MockBackend::new(config.clone())),
-        BackendMode::Remote => Box::new(remote::RemoteBackend::new(config.clone())),
-    }
+    Box::new(remote::RemoteBackend::new(config.clone()))
 }

@@ -4,7 +4,7 @@ use egui::{
 };
 use messaging_protocol::MAX_BIO_LEN;
 
-use crate::models::{BackendMode, ProfileImageTarget, Rgb};
+use crate::models::{ProfileImageTarget, Rgb};
 use crate::state::{ActiveModal, AppState};
 use crate::ui::{theme, widgets};
 
@@ -185,36 +185,13 @@ fn render_server_settings_modal(ctx: &Context, state: &mut AppState) {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Test the UI in Local Demo Mode now, then switch to Remote Server once your backend is ready.",
+                            "Connect to your Relay messaging server and set your account details.",
                         )
                         .color(theme::TEXT_MUTED)
                         .size(12.5),
                     );
 
                     ui.add_space(16.0);
-
-                    // Transport Mode Selector.
-                    ui.label(
-                        RichText::new("BACKEND MODE")
-                            .color(theme::TEXT_SECONDARY)
-                            .strong()
-                            .size(11.0),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(
-                            &mut state.settings_draft.mode,
-                            BackendMode::Mock,
-                            "Local Demo Mode (Mock)",
-                        );
-                        ui.selectable_value(
-                            &mut state.settings_draft.mode,
-                            BackendMode::Remote,
-                            "Remote Server (Custom)",
-                        );
-                    });
-
-                    ui.add_space(14.0);
 
                     // Local Profile fields.
                     ui.label(
@@ -302,25 +279,6 @@ fn render_server_settings_modal(ctx: &Context, state: &mut AppState) {
                                     .desired_width(f32::INFINITY),
                             );
                         });
-
-                    if state.settings_draft.mode == BackendMode::Remote {
-                        ui.add_space(10.0);
-                        Frame::new()
-                            .fill(theme::BG_SIDEBAR)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(
-                                        "Ready to integrate: implement your server protocol inside src/backend/remote.rs (MessagingBackend trait) without modifying any UI code.",
-                                    )
-                                    .color(theme::TEXT_SECONDARY)
-                                    .size(12.0),
-                                );
-                            });
-                    }
-
-                    ui.add_space(20.0);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if widgets::blurple_button(ui, "Save & Apply").clicked() {

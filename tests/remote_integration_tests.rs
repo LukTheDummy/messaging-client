@@ -1,10 +1,10 @@
 use std::time::{Duration, Instant};
 
-use messaging_client::models::{BackendMode, ConnectionState, MessageDelivery, Presence, ServerConfig};
+use messaging_client::models::{ConnectionState, MessageDelivery, Presence, ServerConfig};
 use messaging_client::state::AppState;
 use messaging_server::config::ServerSettings;
 use messaging_server::{serve_listener, AppContext};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 use tokio::net::TcpListener;
 
 fn spawn_server_on_thread(settings: ServerSettings) -> String {
@@ -28,7 +28,6 @@ fn spawn_server_on_thread(settings: ServerSettings) -> String {
 
 fn remote_config(ws_url: &str, handle: &str, display_name: &str) -> ServerConfig {
     ServerConfig {
-        mode: BackendMode::Remote,
         server_url: ws_url.to_string(),
         auth_token: String::new(),
         display_name: display_name.to_string(),
@@ -314,6 +313,101 @@ fn profile_customization_persists_across_remote_sync_and_reconnect() {
     assert_eq!(
         alice2.current_user.banner_image.as_deref(),
         Some(expected_banner.as_str())
+    );
+}
+
+#[test]
+fn server_persists_full_message_history_notes_and_paginates_across_restart() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("nested").join("messages.db");
+    let db_path_str = db_path.to_str().unwrap().to_string();
+
+    let mut settings1 = ServerSettings::in_memory_for_tests();
+    settings1.db_path = db_path_str.clone();
+    settings1.max_history = 2;
+
+    let ws_url1 = spawn_server_on_thread(settings1);
+
+    let mut alice = AppState::new(remote_config(&ws_url1, "alice", "Alice"));
+    let mut bob = AppState::new(remote_config(&ws_url1, "bob", "Bob"));
+
+    wait_until("both clients connected", &mut [&mut alice, &mut bob], |s| {
+        matches!(s[0].connection, ConnectionState::Connected { .. })
+            && matches!(s[1].connection, ConnectionState::Connected { .. })
+    });
+
+    alice.start_new_dm("@bob".to_string(), Some("Bob".to_string()));
+    wait_until("alice conversation created", &mut [&mut alice, &mut bob], |s| {
+        s[0].conversations.len() == 1
+    });
+    let conv_id = alice.conversations[0].id.clone();
+
+    for idx in 1..=5 {
+        alice.set_current_draft(format!("Saved msg #{idx}"));
+        alice.submit_composer();
+        wait_until(
+            "message saved and delivered",
+            &mut [&mut alice, &mut bob],
+            |s| {
+                s[0].conversations[0].messages.len() == idx
+                    && s[0].conversations[0]
+                        .messages
+                        .last()
+                        .is_some_and(|m| m.delivery == MessageDelivery::Sent)
+                    && s[1].conversations.len() == 1
+                    && s[1].conversations[0].messages.len() == idx
+            },
+        );
+    }
+
+    alice.save_conversation_note(conv_id.clone(), "Persisted contact note".to_string());
+    for _ in 0..5 {
+        alice.poll_backend();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    drop(alice);
+    drop(bob);
+
+    // Start a brand-new server instance pointing at the same SQLite DB with max_history = 2.
+    let mut settings2 = ServerSettings::in_memory_for_tests();
+    settings2.db_path = db_path_str;
+    settings2.max_history = 2;
+    let ws_url2 = spawn_server_on_thread(settings2);
+
+    let mut alice2 = AppState::new(remote_config(&ws_url2, "alice", "Alice"));
+    wait_until("alice2 loads persisted recent snapshot", &mut [&mut alice2], |s| {
+        matches!(s[0].connection, ConnectionState::Connected { .. })
+            && s[0].conversations.len() == 1
+            && s[0].conversations[0].messages.len() == 2
+    });
+
+    assert!(alice2.conversations[0].has_more_history);
+    assert_eq!(alice2.conversations[0].note, "Persisted contact note");
+    assert_eq!(alice2.conversations[0].messages[0].content, "Saved msg #4");
+    assert_eq!(alice2.conversations[0].messages[1].content, "Saved msg #5");
+
+    // Page backwards twice (page size 50 fetches all remaining 3 messages cleanly).
+    alice2.load_older_messages(conv_id.clone());
+    wait_until("alice2 loads older history page", &mut [&mut alice2], |s| {
+        !s[0].conversations[0].loading_older_messages && s[0].conversations[0].messages.len() == 5
+    });
+
+    assert!(!alice2.conversations[0].has_more_history);
+    let contents: Vec<&str> = alice2.conversations[0]
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(
+        contents,
+        vec![
+            "Saved msg #1",
+            "Saved msg #2",
+            "Saved msg #3",
+            "Saved msg #4",
+            "Saved msg #5",
+        ]
     );
 }
 

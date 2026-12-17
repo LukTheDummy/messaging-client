@@ -518,11 +518,17 @@ fn handle_disconnected_command(
         BackendCommand::SetPresence { presence } => {
             *current_presence = to_wire_presence(presence);
         }
+        BackendCommand::LoadOlderMessages { .. } => {
+            let _ = event_tx.send(BackendEvent::ErrorBanner(
+                "Cannot load older messages while disconnected.".to_string(),
+            ));
+        }
         BackendCommand::EditMessage { .. }
         | BackendCommand::DeleteMessage { .. }
         | BackendCommand::MarkRead { .. }
         | BackendCommand::SendTyping { .. }
         | BackendCommand::UpdateProfile { .. }
+        | BackendCommand::UpdateConversationMeta { .. }
         | BackendCommand::Reconnect { .. } => {}
     }
 }
@@ -609,6 +615,24 @@ fn command_to_frame(
             banner_color: Some(to_wire_rgb(banner_color)),
             avatar_image: Some(avatar_image),
             banner_image: Some(banner_image),
+        }),
+        BackendCommand::LoadOlderMessages {
+            conversation_id,
+            before_message_id,
+            limit,
+        } => Some(ClientFrame::LoadMessages {
+            conversation_id: conversation_id.0,
+            before_message_id: before_message_id.map(|id| id.0),
+            limit: Some(limit),
+        }),
+        BackendCommand::UpdateConversationMeta {
+            conversation_id,
+            pinned,
+            note,
+        } => Some(ClientFrame::UpdateConversationMeta {
+            conversation_id: conversation_id.0,
+            pinned,
+            note,
         }),
         BackendCommand::Reconnect { .. } => None,
     }
@@ -723,6 +747,17 @@ fn emit_server_frame(
         ServerFrame::Error { message } => {
             let _ = event_tx.send(BackendEvent::ErrorBanner(message));
         }
+        ServerFrame::MessagesPage {
+            conversation_id,
+            messages,
+            has_more,
+        } => {
+            let _ = event_tx.send(BackendEvent::OlderMessagesLoaded {
+                conversation_id: ConversationId::new(conversation_id),
+                messages: messages.into_iter().map(from_wire_message).collect(),
+                has_more,
+            });
+        }
         ServerFrame::Pong => {}
     }
 }
@@ -821,6 +856,8 @@ fn from_wire_conversation(c: WireConversation) -> DirectConversation {
         peer_typing: c.peer_typing,
         pinned: c.pinned,
         note: c.note,
+        has_more_history: c.has_more_history,
+        loading_older_messages: false,
     }
 }
 

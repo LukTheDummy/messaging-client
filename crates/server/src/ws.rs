@@ -848,5 +848,45 @@ async fn handle_client_frame(
                 );
             }
         }
+        ClientFrame::LoadMessages {
+            conversation_id,
+            before_message_id,
+            limit,
+        } => {
+            let db = ctx.db.clone();
+            let uid = user_id.to_string();
+            let cid = conversation_id.clone();
+            let lim = limit.unwrap_or(50);
+            let res = tokio::task::spawn_blocking(move || {
+                db.list_messages_paginated(&cid, &uid, lim, before_message_id.as_deref())
+            })
+            .await;
+
+            match res {
+                Ok(Ok((messages, has_more))) => {
+                    ctx.hub.send_to_connection(
+                        user_id,
+                        conn_id,
+                        ServerFrame::MessagesPage {
+                            conversation_id,
+                            messages,
+                            has_more,
+                        },
+                    );
+                }
+                Ok(Err(err)) => {
+                    ctx.hub.send_to_connection(
+                        user_id,
+                        conn_id,
+                        ServerFrame::Error {
+                            message: err.to_string(),
+                        },
+                    );
+                }
+                Err(e) => {
+                    warn!(error = %e, "LoadMessages join error");
+                }
+            }
+        }
     }
 }

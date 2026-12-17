@@ -6,7 +6,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use messaging_protocol::{
     normalize_handle, AuthResponse, ErrorResponse, HealthResponse, LoginRequest,
-    MessagesPageResponse, RegisterRequest, ServerInfoResponse, WireConversation, WireUser,
+    MessagesPageResponse, RegisterRequest, SearchMessagesResponse, ServerInfoResponse,
+    WireConversation, WireUser,
 };
 use serde::Deserialize;
 
@@ -284,7 +285,7 @@ pub async fn list_conversation_messages(
     let limit = query.limit.unwrap_or(50);
     let before = query.before;
 
-    let messages = tokio::task::spawn_blocking(move || {
+    let (messages, has_more) = tokio::task::spawn_blocking(move || {
         db.list_messages_paginated(&cid, &user.id, limit, before.as_deref())
     })
     .await
@@ -292,6 +293,39 @@ pub async fn list_conversation_messages(
 
     Ok(Json(MessagesPageResponse {
         conversation_id,
+        messages,
+        has_more,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchMessagesQuery {
+    pub q: String,
+    pub conversation_id: Option<String>,
+    pub limit: Option<usize>,
+}
+
+pub async fn search_messages(
+    State(ctx): State<AppContext>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    Query(query): Query<SearchMessagesQuery>,
+) -> Result<Json<SearchMessagesResponse>, ApiError> {
+    let user = require_bearer_user(&ctx, &headers, client_ip).await?;
+    let db = ctx.db.clone();
+    let q_clean = query.q.trim().to_string();
+    let q_for_db = q_clean.clone();
+    let conv_id = query.conversation_id;
+    let limit = query.limit.unwrap_or(50);
+
+    let messages = tokio::task::spawn_blocking(move || {
+        db.search_messages_for_user(&user.id, conv_id.as_deref(), &q_for_db, limit)
+    })
+    .await
+    .map_err(|e| DbError::Internal(format!("Task join error: {e}")))??;
+
+    Ok(Json(SearchMessagesResponse {
+        query: q_clean,
         messages,
     }))
 }

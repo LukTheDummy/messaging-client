@@ -4,9 +4,9 @@ A pure-Rust desktop 1:1 direct-messaging client styled after Discord's dark UI, 
 
 ## Workspace Layout
 
-- `.` (`messaging-client`): Desktop GUI client (`src/ui/`, `src/state.rs`, `src/models.rs`) with pluggable `MockBackend` (Local Demo Mode) and `RemoteBackend` (`src/backend/remote.rs`, WebSocket client).
+- `.` (`messaging-client`): Desktop GUI client (`src/ui/`, `src/state.rs`, `src/models.rs`) connected directly to `messaging-server` via `RemoteBackend` (`src/backend/remote.rs`, WebSocket client).
 - `crates/protocol` (`messaging-protocol`): Shared JSON WebSocket frames (`ClientFrame`, `ServerFrame`), REST DTOs, and handle normalization/validation.
-- `crates/server` (`messaging-server`): Axum HTTP + WebSocket server with SQLite persistence (WAL mode), Argon2 password hashing, SHA-256 session tokens, real-time message delivery, typing indicators, and live peer presence broadcasts.
+- `crates/server` (`messaging-server`): Axum HTTP + WebSocket server with durable SQLite message storage (WAL mode + `synchronous=FULL` + periodic/shutdown checkpointing), Argon2 password hashing, SHA-256 session tokens, real-time message delivery, paginated history loading, typing indicators, and live peer presence broadcasts.
 
 ## Features
 
@@ -16,7 +16,8 @@ A pure-Rust desktop 1:1 direct-messaging client styled after Discord's dark UI, 
   - **1:1 Chat Feed (`#313338`)**: DM intro banner, centered date dividers, Discord-style message grouping, reply quote spines, hover actions (`Reply`, `Edit`, `Delete`), in-chat search, typing indicator, and `#383A40` rounded composer (`Enter` sends, `Shift+Enter` newline, `Esc` cancels edit/reply).
   - **Collapsible User Profile Panel (`#232428`)**: Banner color, overlapping circular avatar with cutout presence indicator, About Me, Member Since, and editable per-contact Notes.
 - **Rust Backend (`crates/server`)**:
-  - Real-time 1:1 DMs over WebSockets (`/ws`) with idempotent `local_id` deduplication, replies, edits, deletions, image/file attachment persistence, read receipts, auto-expiring typing indicators, and online/idle/DND/offline presence propagation.
+  - Real-time 1:1 DMs over WebSockets (`/ws`) backed by durable server-side SQLite message storage (`PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, automatic parent directory creation, periodic passive WAL checkpoints, and shutdown `TRUNCATE` checkpoint).
+  - Full-history persistence with idempotent `local_id` deduplication, replies, edits, deletions, image/file attachment persistence, per-contact notes, read receipts, paginated history loading (`LoadMessages` / `MessagesPage` and `GET /api/conversations/{id}/messages`), server-side message search (`GET /api/messages/search`), auto-expiring typing indicators, and online/idle/DND/offline presence propagation.
   - Offline-capable message delivery: messages sent to an offline or not-yet-connected handle are stored in SQLite and delivered in `SyncSnapshot` as soon as they connect.
   - Optional account registration/login (`POST /api/auth/register`, `POST /api/auth/login`) with Argon2 password hashes, or zero-config handle-based connection in local dev mode.
   - Built-in live WebSocket browser test UI served at `GET /` (with a 2-user Split View, Discord-style search drawer across Messages/Images/Links/Files, and attachment composer).
@@ -77,19 +78,17 @@ By default it binds to `0.0.0.0:8080` so both LAN peers and router port-forwardi
 
 ## Running the Desktop Client
 
-Run in **Local Demo Mode** (`MockBackend`):
+Start the server first (see above), then launch the desktop client:
 
 ```bash
 cargo run
 ```
 
-Connect directly to the Rust backend server in **Remote Server Mode**:
+By default it connects to `ws://127.0.0.1:8080/ws`. You can pre-configure the connection via environment variables (`MESSAGING_SERVER_URL`, `MESSAGING_AUTH_TOKEN`, `MESSAGING_HANDLE`, `MESSAGING_DISPLAY_NAME`) or update them at runtime via the in-app **Settings (`⚙`)** modal:
 
 ```bash
-MESSAGING_MODE=remote MESSAGING_SERVER_URL=ws://127.0.0.1:8080/ws cargo run
+MESSAGING_SERVER_URL=ws://127.0.0.1:8080/ws MESSAGING_HANDLE=alice cargo run
 ```
-
-You can also pass `MESSAGING_AUTH_TOKEN=<token>` or switch between Demo Mode and Remote Mode at runtime via the in-app **Settings (`⚙`)** modal (setting your handle, display name, server URL, and optional auth token).
 
 ## Backend API Summary
 
@@ -104,7 +103,8 @@ You can also pass `MESSAGING_AUTH_TOKEN=<token>` or switch between Demo Mode and
 - `GET /api/users?q=&limit=` — Search/list users with live presence overlaid.
 - `GET /api/users/{handle}` — Fetch a user profile with live presence overlaid.
 - `GET /api/conversations` — *(Bearer token required)* List the authenticated user's 1:1 conversations.
-- `GET /api/conversations/{id}/messages?limit=&before=` — *(Bearer token required)* Cursor-paginated message history for a conversation.
+- `GET /api/conversations/{id}/messages?limit=&before=` — *(Bearer token required)* Cursor-paginated message history for a conversation (includes `has_more`).
+- `GET /api/messages/search?q=&conversation_id=&limit=` — *(Bearer token required)* Search full saved message history on the server.
 
 ### Admin Management Endpoints *(Admin Bearer token required)*
 
@@ -125,7 +125,7 @@ You can also pass `MESSAGING_AUTH_TOKEN=<token>` or switch between Demo Mode and
 1. Connect to `ws://<host>/ws` (optionally passing `Authorization: Bearer <token>`).
 2. Send `{"type":"authenticate","handle":"alice","display_name":"Alice","auth_token":null,"presence":"online"}`.
 3. Receive `SyncSnapshot` containing `current_user` and all persisted `conversations`.
-4. Exchange `ClientFrame` / `ServerFrame` JSON messages (`start_conversation`, `send_message`, `edit_message`, `delete_message`, `mark_read`, `set_presence`, `send_typing`, `update_profile`, `update_conversation_meta`, `ping`).
+4. Exchange `ClientFrame` / `ServerFrame` JSON messages (`start_conversation`, `send_message`, `edit_message`, `delete_message`, `load_messages`, `mark_read`, `set_presence`, `send_typing`, `update_profile`, `update_conversation_meta`, `ping`).
 
 ## Running Tests
 

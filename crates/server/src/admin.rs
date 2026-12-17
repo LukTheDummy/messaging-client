@@ -83,6 +83,7 @@ pub async fn status(
         heartbeat_interval_secs: ctx.settings.heartbeat_interval_secs,
         heartbeat_timeout_secs: ctx.settings.heartbeat_timeout_secs,
         max_ws_frame_bytes: ctx.settings.max_ws_frame_bytes,
+        db_path: Some(ctx.settings.db_path.clone()),
         config: cfg,
     }))
 }

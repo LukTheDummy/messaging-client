@@ -206,7 +206,6 @@ pub fn render_rail(ui: &mut Ui, state: &mut AppState) {
             // Connection state indicator dot.
             let dot_color = match &state.connection {
                 ConnectionState::Connected { .. } => theme::STATUS_ONLINE,
-                ConnectionState::MockLocal => theme::BLURPLE,
                 ConnectionState::Connecting => theme::STATUS_IDLE,
                 ConnectionState::Disconnected { .. } => theme::STATUS_DND,
             };

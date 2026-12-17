@@ -1,10 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use messaging_client::models::{BackendMode, ServerConfig};
+use messaging_client::models::ServerConfig;
 use messaging_client::ui::DiscordClientApp;
 
 fn main() -> eframe::Result<()> {
-    // Allow pre-configuring server URL or mode via environment variables once your server is ready.
+    // Allow pre-configuring server URL, auth token, and identity via environment variables.
     let mut config = ServerConfig::default();
     if let Ok(url) = std::env::var("MESSAGING_SERVER_URL") {
         if !url.trim().is_empty() {
@@ -14,9 +14,14 @@ fn main() -> eframe::Result<()> {
     if let Ok(token) = std::env::var("MESSAGING_AUTH_TOKEN") {
         config.auth_token = token;
     }
-    if let Ok(mode) = std::env::var("MESSAGING_MODE") {
-        if mode.eq_ignore_ascii_case("remote") {
-            config.mode = BackendMode::Remote;
+    if let Ok(handle) = std::env::var("MESSAGING_HANDLE") {
+        if !handle.trim().is_empty() {
+            config.handle = handle;
+        }
+    }
+    if let Ok(display_name) = std::env::var("MESSAGING_DISPLAY_NAME") {
+        if !display_name.trim().is_empty() {
+            config.display_name = display_name;
         }
     }
 
